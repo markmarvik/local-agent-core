@@ -4,14 +4,23 @@ project(local-agent-core LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# nlohmann/json (prefer single-header or FetchContent)
 include(FetchContent)
+
+# nlohmann/json
 FetchContent_Declare(
   nlohmann_json
   GIT_REPOSITORY https://github.com/nlohmann/json.git
   GIT_TAG v3.11.3
 )
 FetchContent_MakeAvailable(nlohmann_json)
+
+# cpp-httplib (header-only)
+FetchContent_Declare(
+  httplib
+  GIT_REPOSITORY https://github.com/yhirose/cpp-httplib.git
+  GIT_TAG v0.18.3
+)
+FetchContent_MakeAvailable(httplib)
 
 # libcurl
 find_package(CURL REQUIRED)
@@ -28,6 +37,7 @@ add_executable(local-agent-core
 target_include_directories(local-agent-core PRIVATE include)
 target_link_libraries(local-agent-core PRIVATE
   nlohmann_json::nlohmann_json
+  httplib::httplib
   CURL::libcurl
 )
 
