@@ -1,0 +1,13 @@
+*.o
+*.a
+*.so
+build/
+data/
+.cache/
+*.user
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.swp
+.DS_Store
