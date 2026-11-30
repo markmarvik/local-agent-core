@@ -19,7 +19,6 @@ find_package(CURL REQUIRED)
 add_executable(local-agent-core
   src/main.cpp
   src/hyperqwen_client.cpp
-  src/agent.cpp
   src/context_manager.cpp
   src/hierarchy.cpp
   src/scheduler.cpp
