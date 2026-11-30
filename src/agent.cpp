@@ -1,0 +1,216 @@
+#include "agent.hpp"
+
+#include <algorithm>
+
+namespace la {
+
+namespace {
+constexpr int kHistoryLimit = 24;
+constexpr int kKeepRecent = 12;
+
+std::string truncate(const std::string& s, std::size_t n) {
+    if (s.size() <= n) return s;
+    return s.substr(0, n) + "...";
+}
+}  // namespace
+
+long long Agent::now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+long long Agent::estimate_tokens(const std::string& text) {
+    return std::max(1LL, static_cast<long long>(text.size()) / 4);
+}
+
+Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name)
+    : llm_(std::move(llm)), name_(std::move(name)), created_ms_(now_ms()) {
+    history_.push_back({"system",
+        "You are the Head of Staff, a local orchestrating agent. You coordinate "
+        "sub-agents (research, code, writing), keep the context lean, and answer "
+        "the user directly and concisely."});
+
+    subagents_.push_back({"Researcher", "research", "idle", 0});
+    subagents_.push_back({"Coder", "code", "idle", 0});
+    subagents_.push_back({"Writer", "writing", "idle", 0});
+
+    Task t;
+    t.id = next_task_id_++;
+    t.name = "Daily digest";
+    t.schedule = "daily";
+    tasks_.push_back(t);
+}
+
+TurnResult Agent::run_turn(const std::string& prompt) {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    history_.push_back({"user", prompt});
+    record_event("chat", name_, "prompt: " + truncate(prompt, 160));
+
+    int sub = subagent_rr_ % static_cast<int>(subagents_.size());
+    subagent_rr_++;
+    SubAgent& sa = subagents_[sub];
+    sa.status = "active";
+    record_event("subagent", sa.name, "switched to " + sa.name + " (" + sa.role + ")");
+
+    TurnResult result;
+    try {
+        result.reply = llm_->chat(history_);
+    } catch (const std::exception& e) {
+        sa.status = "idle";
+        record_event("system", name_, std::string("turn failed: ") + e.what());
+        // Roll back the user message so the conversation stays consistent.
+        history_.pop_back();
+        throw;
+    }
+
+    result.tokens_in = estimate_tokens(prompt);
+    result.tokens_out = estimate_tokens(result.reply);
+    tokens_in_total_ += result.tokens_in;
+    tokens_out_total_ += result.tokens_out;
+
+    history_.push_back({"assistant", result.reply});
+    record_event("tool", name_, "chat.completions (in=" + std::to_string(result.tokens_in) +
+                                    "tok, out=" + std::to_string(result.tokens_out) + "tok)");
+    record_event("chat", name_, "reply: " + truncate(result.reply, 160));
+
+    sa.turns++;
+    sa.status = "done";
+
+    if (static_cast<int>(history_.size()) > kHistoryLimit)
+        compact_history_locked();
+
+    return result;
+}
+
+void Agent::compact_history_locked() {
+    // Keep the system prompt plus the most recent kKeepRecent messages.
+    std::vector<LlmMessage> kept;
+    kept.push_back(history_.front());
+    std::size_t start = history_.size() - static_cast<std::size_t>(kKeepRecent);
+    if (start < 1) start = 1;
+    for (std::size_t i = start; i < history_.size(); ++i)
+        kept.push_back(history_[i]);
+    history_ = std::move(kept);
+    compactions_++;
+    record_event("compaction", name_, "context compacted (compaction #" +
+                  std::to_string(compactions_) + ")");
+}
+
+void Agent::record_event(const std::string& type, const std::string& agent, const std::string& detail) {
+    Event e;
+    e.id = next_event_id_++;
+    e.ts_ms = now_ms();
+    e.type = type;
+    e.agent = agent;
+    e.detail = detail;
+    events_.push_back(e);
+    if (events_.size() > 500)
+        events_.erase(events_.begin(), events_.begin() + (events_.size() - 500));
+}
+
+Json Agent::state_json() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    Json ctx = Json::object();
+    ctx.set("messages", static_cast<long long>(history_.size()));
+    ctx.set("tokens_in_total", tokens_in_total_);
+    ctx.set("tokens_out_total", tokens_out_total_);
+    ctx.set("estimated_tokens", estimate_tokens([&] {
+        std::string all;
+        for (const auto& m : history_) all += m.content;
+        return all;
+    }()));
+    ctx.set("compactions", compactions_);
+
+    Json subs = Json::array();
+    for (const auto& s : subagents_) subs.push_back(s.to_json());
+
+    Json ts = Json::array();
+    for (const auto& t : tasks_) ts.push_back(t.to_json());
+
+    Json j = Json::object();
+    j.set("agent", name_);
+    j.set("created_ms", created_ms_);
+    j.set("upstream", llm_ ? llm_->options().base_url : std::string(""));
+    j.set("model", llm_ ? llm_->options().model : std::string(""));
+    j.set("context", std::move(ctx));
+    j.set("subagents", std::move(subs));
+    j.set("tasks", std::move(ts));
+    return j;
+}
+
+Json Agent::events_json(long long since_id) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    Json arr = Json::array();
+    for (const auto& e : events_)
+        if (e.id > since_id) arr.push_back(e.to_json());
+    return arr;
+}
+
+long long Agent::last_event_id() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return events_.empty() ? 0 : events_.back().id;
+}
+
+Json Agent::export_state() const {
+    Json j = state_json();
+
+    Json hist = Json::array();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& m : history_) {
+            Json mj = Json::object();
+            mj.set("role", m.role);
+            mj.set("content", m.content);
+            hist.push_back(mj);
+        }
+    }
+    j.set("history", std::move(hist));
+    return j;
+}
+
+void Agent::import_state(const Json& j) {
+    std::lock_guard<std::mutex> lock(mu_);
+
+    const Json& hist = j.at("history");
+    if (hist.is_array()) {
+        history_.clear();
+        for (std::size_t i = 0; i < hist.size(); ++i) {
+            const Json& m = hist.at(i);
+            history_.push_back({m.at("role").as_string(), m.at("content").as_string()});
+        }
+    }
+    if (history_.empty())
+        history_.push_back({"system", "You are the Head of Staff."});
+
+    const Json& ctx = j.at("context");
+    tokens_in_total_ = ctx.at("tokens_in_total").as_int();
+    tokens_out_total_ = ctx.at("tokens_out_total").as_int();
+    compactions_ = ctx.at("compactions").as_int();
+
+    const Json& subs = j.at("subagents");
+    if (subs.is_array()) {
+        subagents_.clear();
+        for (std::size_t i = 0; i < subs.size(); ++i) {
+            const Json& s = subs.at(i);
+            subagents_.push_back({s.at("name").as_string(), s.at("role").as_string(),
+                                  s.at("status").as_string(), s.at("turns").as_int()});
+        }
+    }
+
+    const Json& ts = j.at("tasks");
+    if (ts.is_array()) {
+        tasks_.clear();
+        next_task_id_ = 1;
+        for (std::size_t i = 0; i < ts.size(); ++i) {
+            const Json& t = ts.at(i);
+            tasks_.push_back({t.at("id").as_int(), t.at("name").as_string(),
+                              t.at("schedule").as_string(), t.at("status").as_string(),
+                              t.at("last_run_ms").as_int()});
+            next_task_id_ = std::max(next_task_id_, t.at("id").as_int() + 1);
+        }
+    }
+}
+
+}  // namespace la
