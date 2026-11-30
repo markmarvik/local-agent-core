@@ -12,7 +12,7 @@ Those create short-lived Workers (which can run in parallel).
 
 Each agent keeps its own context. Only the active agent’s history is sent to HyperQwen. When a context grows past ~80k tokens it is compacted into a structured summary (goal, open tasks, decisions, next action) so the agent stays focused.
 
-## Build
+## Build & Run
 
 ```bash
 mkdir build && cd build
@@ -23,6 +23,8 @@ make -j
 
 Requires HyperQwen running at `http://127.0.0.1:18020/v1`.
 
+Open **http://127.0.0.1:8080** for the local web UI (simple chat page).
+
 ## Layout
 
 - `include/` — agent context, context manager, HyperQwen client, hierarchy, tools, scheduler
@@ -32,4 +34,4 @@ Requires HyperQwen running at `http://127.0.0.1:18020/v1`.
 
 ## Status
 
-Skeleton. The local AI (Head of Staff running on HyperQwen) is expected to implement the remaining pieces in the order listed in `PLAN.md`.
+Skeleton + basic local web UI. The local AI (Head of Staff running on HyperQwen) is expected to implement the remaining pieces in the order listed in `PLAN.md`.
