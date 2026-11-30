@@ -27,7 +27,34 @@ AgentContext ContextManager::load(const std::string& id) {
     ctx.estimated_tokens = j.value("estimated_tokens", 0);
     ctx.parent_id = j.value("parent_id", "");
     ctx.status = j.value("status", "active");
-    // TODO: deserialize messages, children, metadata
+
+    if (j.contains("messages") && j["messages"].is_array()) {
+        for (const auto& jm : j["messages"]) {
+            Message m;
+            m.role = jm.value("role", "");
+            m.content = jm.value("content", "");
+            if (jm.contains("tool_call_id") && !jm["tool_call_id"].is_null())
+                m.tool_call_id = jm["tool_call_id"].get<std::string>();
+            if (jm.contains("name") && !jm["name"].is_null())
+                m.name = jm["name"].get<std::string>();
+            ctx.messages.push_back(std::move(m));
+        }
+    }
+
+    if (j.contains("children") && j["children"].is_array()) {
+        for (const auto& c : j["children"]) {
+            if (c.is_string()) ctx.children.push_back(c.get<std::string>());
+        }
+    }
+
+    if (j.contains("metadata") && j["metadata"].is_object()) {
+        for (auto& [k, v] : j["metadata"].items()) {
+            if (v.is_string()) ctx.metadata[k] = v.get<std::string>();
+        }
+    }
+
+    // Recalculate estimate
+    ctx.estimated_tokens = estimate_tokens(ctx);
     return ctx;
 }
 
@@ -37,10 +64,27 @@ void ContextManager::save(const AgentContext& ctx) {
     j["id"] = ctx.id;
     j["role"] = ctx.role;
     j["system_prompt"] = ctx.system_prompt;
-    j["estimated_tokens"] = ctx.estimated_tokens;
+    j["estimated_tokens"] = estimate_tokens(ctx);  // always fresh
     j["parent_id"] = ctx.parent_id;
     j["status"] = ctx.status;
-    // TODO: serialize messages etc.
+
+    json msgs = json::array();
+    for (const auto& m : ctx.messages) {
+        json jm;
+        jm["role"] = m.role;
+        jm["content"] = m.content;
+        if (m.tool_call_id) jm["tool_call_id"] = *m.tool_call_id;
+        if (m.name) jm["name"] = *m.name;
+        msgs.push_back(jm);
+    }
+    j["messages"] = msgs;
+
+    j["children"] = ctx.children;
+
+    json meta = json::object();
+    for (const auto& [k, v] : ctx.metadata) meta[k] = v;
+    j["metadata"] = meta;
+
     std::ofstream f(path);
     f << j.dump(2);
 }
