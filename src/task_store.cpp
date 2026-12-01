@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -65,7 +66,64 @@ uint64_t fnv1a64(const std::string& s) {
     return h;
 }
 
+class EventFileLock {
+public:
+    explicit EventFileLock(const std::string& path) {
+        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd_ < 0) throw std::runtime_error("cannot open event lock");
+        while (::flock(fd_, LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                ::close(fd_);
+                throw std::runtime_error("cannot lock events");
+            }
+        }
+    }
+    ~EventFileLock() {
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
+    }
+    EventFileLock(const EventFileLock&) = delete;
+    EventFileLock& operator=(const EventFileLock&) = delete;
 
+private:
+    int fd_ = -1;
+};
+
+long long read_seq(const std::string& path) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    char buf[32] = {};
+    ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) return 0;
+    long long v = 0;
+    for (ssize_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) v = v * 10 + (buf[i] - '0');
+    return v;
+}
+
+void write_seq(const std::string& path, long long seq) {
+    std::string tmp = path + ".tmp";
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) throw std::runtime_error("cannot write event seq");
+    std::string body = std::to_string(seq) + "\n";
+    ssize_t n = ::write(fd, body.data(), body.size());
+    ::close(fd);
+    if (n != static_cast<ssize_t>(body.size()) || ::rename(tmp.c_str(), path.c_str()) != 0)
+        throw std::runtime_error("cannot write event seq");
+}
+
+void append_line(const std::string& path, const std::string& line) {
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    std::size_t off = 0;
+    while (off < line.size()) {
+        ssize_t n = ::write(fd, line.data() + off, line.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        off += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+}
 
 }  // namespace
 
@@ -294,17 +352,10 @@ EventRec TaskStore::append_event(const std::string& task_id, const std::string& 
     ev.task_id = task_id;
     ev.data = truncate_data(std::move(data), ev.truncated);
 
+    EventFileLock seq_lock(root_ + "/events.lock");
     std::string seq_path = root_ + "/events.seq";
-    long long seq = 0;
-    {
-        std::ifstream in(seq_path);
-        if (in) in >> seq;
-    }
-    ev.seq = seq + 1;
-    {
-        std::ofstream out(seq_path, std::ios::trunc);
-        out << ev.seq << "\n";
-    }
+    ev.seq = read_seq(seq_path) + 1;
+    write_seq(seq_path, ev.seq);
     if (type == "llm.usage" && ev.data.is_object()) {
         ev.data.set("seq", ev.seq);
         ev.data.set("ts", ev.ts_ms);
@@ -313,14 +364,8 @@ EventRec TaskStore::append_event(const std::string& task_id, const std::string& 
 
     Json j = event_json(ev);
     std::string line = j.dump() + "\n";
-    {
-        std::ofstream g(root_ + "/events.jsonl", std::ios::app);
-        g << line;
-    }
-    if (valid_id(task_id)) {
-        std::ofstream t(task_dir(task_id) + "/events.jsonl", std::ios::app);
-        t << line;
-    }
+    append_line(root_ + "/events.jsonl", line);
+    if (valid_id(task_id)) append_line(task_dir(task_id) + "/events.jsonl", line);
     return ev;
 }
 
