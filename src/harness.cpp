@@ -576,12 +576,14 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
         item.started_ms = item.started_ms ? item.started_ms : TaskStore::now_ms();
         item.updated_ms = TaskStore::now_ms();
         item.pid = ::getpid();
+        item.pid_start = process_start_time(item.pid);
         store.save(item);
         Json st = Json::object();
         st.set("state", "running");
         store.append_event(id, "task.state", st);
     } else {
         item.pid = ::getpid();
+        item.pid_start = process_start_time(item.pid);
         item.updated_ms = TaskStore::now_ms();
         store.save(item);
         Json ev = Json::object();
@@ -882,6 +884,11 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     WorkItem probe = item;
                     return canceled(store, probe, g_worker_stop);
                 };
+                po.on_started = [&store, &item](long long pgid) {
+                    item.pi_pgid = pgid;
+                    item.pi_start = process_start_time(pgid);
+                    store.save(item);
+                };
                 write_state(store, id, hst);
                 PiRunResult pr;
                 {
@@ -893,6 +900,9 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                         pr = pi(po);
                     }
                 }
+                item.pi_pgid = 0;
+                item.pi_start = 0;
+                store.save(item);
                 for (auto& u : pr.usages) record_turn_usage(store, item, u, step.id);
                 bool halted = pr.stopped || canceled(store, item, g_worker_stop);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);

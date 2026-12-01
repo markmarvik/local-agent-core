@@ -186,9 +186,14 @@ std::vector<std::string> pi_child_env(const std::string& path) {
         std::string kv = *e;
         auto eq = kv.find('=');
         std::string name = eq == std::string::npos ? kv : kv.substr(0, eq);
-        if (name.rfind("LAC_", 0) == 0) continue;
-        if (name == "PATH" || name == "TERM" || name == "NO_COLOR" || name == "NODE_DISABLE_COLORS") continue;
-        env.push_back(std::move(kv));
+        static const char* const kExact[] = {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TMPDIR", "TZ"};
+        static const char* const kPrefix[] = {"LC_", "XDG_", "PI_"};
+        bool keep = false;
+        for (const char* k : kExact)
+            if (name == k) keep = true;
+        for (const char* p : kPrefix)
+            if (name.rfind(p, 0) == 0) keep = true;
+        if (keep) env.push_back(std::move(kv));
     }
     env.push_back("PATH=" + path);
     env.push_back("TERM=dumb");
@@ -346,6 +351,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     ::close(fds[1]);
     ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
     ::setpgid(pid, pid);
+    if (opts.on_started) opts.on_started(pid);
 
     std::string buf;
     std::string line_acc;

@@ -122,6 +122,12 @@ namespace {
 void on_term(int) { g_worker_stop = 1; }
 }  // namespace
 
+bool prepare_respawn(TaskStore& store, const WorkItem& item) {
+    if (store.worker_running(item.id)) return false;
+    store.signal_pi_group(item);
+    return true;
+}
+
 int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options opts,
                     std::shared_ptr<HttpTransport> transport) {
     g_worker_stop = 0;

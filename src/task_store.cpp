@@ -589,6 +589,9 @@ Json TaskStore::item_to_json(const WorkItem& item) const {
     j.set("tokens_in", item.tokens_in);
     j.set("tokens_out", item.tokens_out);
     j.set("pid", item.pid);
+    j.set("pid_start", item.pid_start);
+    j.set("pi_pgid", item.pi_pgid);
+    j.set("pi_start", item.pi_start);
     if (item.checkpoint) {
         Json c = Json::object();
         c.set("seq", item.checkpoint->seq);
@@ -652,6 +655,9 @@ WorkItem TaskStore::item_from_json(const Json& j) const {
     item.tokens_in = j.at("tokens_in").as_int();
     item.tokens_out = j.at("tokens_out").as_int();
     item.pid = j.at("pid").as_int();
+    item.pid_start = j.at("pid_start").as_int();
+    item.pi_pgid = j.at("pi_pgid").as_int();
+    item.pi_start = j.at("pi_start").as_int();
     const Json& ck = j.at("checkpoint");
     if (ck.is_object()) {
         Checkpoint c;
@@ -813,11 +819,46 @@ bool TaskStore::worker_running(const std::string& id) const {
     return held;
 }
 
+long long process_start_time(long long pid) {
+    if (pid <= 0) return -1;
+    std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
+    if (!in) return -1;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto rp = text.rfind(')');
+    if (rp == std::string::npos) return -1;
+    std::istringstream fields(text.substr(rp + 1));
+    std::string f;
+    for (int i = 3; i <= 22; ++i) {
+        if (!(fields >> f)) return -1;
+        if (i == 3 && f == "Z") return -1;
+    }
+    try {
+        return std::stoll(f);
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool process_matches(long long pid, long long start) {
+    return pid > 0 && start > 0 && process_start_time(pid) == start;
+}
+
+bool TaskStore::signal_pi_group(const WorkItem& item) const {
+    if (item.pi_pgid <= 0 || item.pi_pgid == ::getpid()) return false;
+    if (!process_matches(item.pi_pgid, item.pi_start)) return false;
+    if (::getpgid(static_cast<pid_t>(item.pi_pgid)) != static_cast<pid_t>(item.pi_pgid)) return false;
+    return ::kill(-static_cast<pid_t>(item.pi_pgid), SIGTERM) == 0;
+}
+
 bool TaskStore::request_cancel(const std::string& id) {
     long long pid = 0;
+    long long pid_start = 0;
+    WorkItem snapshot;
     bool ok = update_control(id, [&](WorkItem& item) {
         if (terminal_state(item.state)) return false;
         pid = item.pid;
+        pid_start = item.pid_start;
+        snapshot = item;
         item.state = "canceled";
         item.ended_ms = now_ms();
         item.updated_ms = item.ended_ms;
@@ -828,7 +869,10 @@ bool TaskStore::request_cancel(const std::string& id) {
     Json data = Json::object();
     data.set("state", "canceled");
     append_event(id, "task.state", data);
-    if (pid > 0 && pid != ::getpid() && worker_running(id)) ::kill(static_cast<pid_t>(pid), SIGTERM);
+    bool worker_signaled = false;
+    if (pid > 0 && pid != ::getpid() && worker_running(id) && process_matches(pid, pid_start))
+        worker_signaled = ::kill(static_cast<pid_t>(pid), SIGTERM) == 0;
+    if (!worker_signaled) signal_pi_group(snapshot);
     return true;
 }
 
