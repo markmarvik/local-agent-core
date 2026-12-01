@@ -64,6 +64,7 @@ struct WorkItem {
     std::string approval_decision;
     bool paused = false;
     bool require_approval = false;
+    bool supervise = false;
     UsageTotals usage_totals;
     std::optional<LlmUsage> usage_last;
     std::vector<std::pair<std::string, UsageTotals>> usage_by_subagent;

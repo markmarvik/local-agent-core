@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <string>
 #include <vector>
 
@@ -32,6 +34,7 @@ struct Cli {
     std::string index_path;
     bool help = false;
     bool require_approval = false;
+    std::optional<bool> supervise;
     std::string title;
     std::string cwd;
     std::string project;

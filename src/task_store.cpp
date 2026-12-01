@@ -602,6 +602,7 @@ Json TaskStore::item_to_json(const WorkItem& item) const {
     j.set("approval_decision", item.approval_decision);
     j.set("paused", item.paused);
     j.set("require_approval", item.require_approval);
+    j.set("supervise", item.supervise);
     j.set("usage_totals", totals_to_json(item.usage_totals));
     if (item.usage_last)
         j.set("usage_last", llm_usage_to_json(*item.usage_last));
@@ -656,6 +657,7 @@ WorkItem TaskStore::item_from_json(const Json& j) const {
     item.approval_decision = j.at("approval_decision").as_string();
     item.paused = j.at("paused").as_bool();
     item.require_approval = j.at("require_approval").as_bool();
+    item.supervise = j.at("supervise").as_bool(false);
     if (j.contains("usage_totals"))
         item.usage_totals = totals_from_json(j.at("usage_totals"));
     if (j.contains("usage_last") && j.at("usage_last").is_object())
@@ -743,6 +745,7 @@ Json TaskStore::public_json(const WorkItem& item) const {
         j.set("error", item.error);
     if (!item.model.empty()) j.set("model", item.model);
     if (item.paused) j.set("paused", true);
+    j.set("supervise", item.supervise);
     if (!item.approval_id.empty()) j.set("approval_id", item.approval_id);
     return j;
 }

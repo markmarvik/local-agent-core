@@ -19,6 +19,7 @@
 #include "api_auth.hpp"
 #include "api_v1.hpp"
 #include "cli.hpp"
+#include "harness.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
@@ -117,6 +118,7 @@ int cmd_submit(const la::Cli& cli) {
         if (!cli.cwd.empty()) b.set("cwd", cli.cwd);
         if (!cli.project.empty()) b.set("project", cli.project);
         if (cli.require_approval) b.set("require_approval", true);
+        if (cli.supervise) b.set("supervise", *cli.supervise);
         body = b.dump();
     }
     if (!cli.idempotency_key.empty()) {
@@ -161,6 +163,10 @@ int cmd_submit(const la::Cli& cli) {
     }
 
     auto item = store.create(cli.title, prompt, "", cli.require_approval, cli.cwd, cli.project);
+    if (cli.supervise.value_or(la::supervise_by_default())) {
+        item.supervise = true;
+        store.save(item);
+    }
     if (!cli.idempotency_key.empty())
         store.remember_idempotency(cli.idempotency_key, body, item.id);
     std::string spawn_err;

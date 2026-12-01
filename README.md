@@ -90,6 +90,12 @@ requires a bearer token, set `LAC_LLM_API_KEY` or put it in a 0600 file at
 print the key. Model calls are serialized (`LAC_MAX_CONCURRENT_LLM`,
 default 1) with a 600000 ms read timeout.
 
+An optional supervisor reviews each finished step and returns one of
+continue, retry with guidance, redirect, pause or stop. It has no tools,
+and anything outside that set becomes pause. Turn it on per task with
+`--supervise` or `"supervise": true`, or for every task with
+`LAC_SUPERVISOR=1`. See the Supervisor section of `docs/plugin-api.md`.
+
 The versioned API (`docs/plugin-api.md`) listens on `127.0.0.1:18090` and
 requires a bearer token from `~/.local/share/local-agent-core/api-token`
 (override with `LAC_TOKEN_FILE`). Do not print the token. Relay should
