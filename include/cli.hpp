@@ -19,6 +19,8 @@ struct Cli {
     bool web = false;
     bool local_only = false;
     std::string bind = "0.0.0.0";
+    bool bind_set = false;
+    bool bind_ignored = false;
     int port = 8080;
     bool port_set = false;
     std::string state_dir;

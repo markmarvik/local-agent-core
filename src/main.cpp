@@ -174,9 +174,12 @@ int run_server(const la::Cli& cli) {
         return fail_json(1, std::string("cannot initialize API token: ") + e.what(), "internal_error");
     }
 
+    if (cli.bind_ignored)
+        std::cerr << "[serve] warning: --bind is ignored; the API listens on 127.0.0.1 only\n";
     la::WebOptions wopts;
     wopts.bind = cli.bind;
     wopts.port = cli.port;
+    wopts.api_port = la::api_port_from_env();
     wopts.index_path = cli.index_path;
     la::WebServer server(wopts, agent);
     if (!cli.state_dir.empty()) {
@@ -202,6 +205,7 @@ int run_server(const la::Cli& cli) {
     api.store = store;
     api.agent = agent;
     api.token = token;
+    api.token_path = token_path;
     api.llm_url = cli.llm_url;
     api.llm_opts = opts;
     api.transport = transport;
@@ -214,14 +218,20 @@ int run_server(const la::Cli& cli) {
     server.set_api_context(std::move(api));
 
     if (!server.start()) {
-        std::cerr << "{\"error\":\"failed to bind " << wopts.bind << ":" << wopts.port
-                  << "\",\"code\":\"bind_failed\"}\n";
+        std::cerr << "{\"error\":\"failed to bind requested address\",\"code\":\"bind_failed\"}\n";
         return 1;
     }
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    std::cout << "[serve] Head of Staff API on http://" << wopts.bind << ":" << wopts.port
-              << "/api/v1\n";
+    if (server.api_on_separate_listener()) {
+        std::cout << "[web] UI started; Head of Staff API on http://127.0.0.1:" << server.api_port()
+                  << "/api/v1\n";
+    } else if (la::ipv4_bind_is_loopback(wopts.bind)) {
+        std::cout << "[serve] Head of Staff API on http://" << wopts.bind << ":" << wopts.port
+                  << "/api/v1\n";
+    } else {
+        std::cout << "[serve] Head of Staff API is loopback-only\n";
+    }
     while (!g_stop)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     server.stop();

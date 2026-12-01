@@ -39,21 +39,32 @@ static std::string random_hex(std::size_t nbytes) {
     return out;
 }
 
+std::string load_api_token(const std::string& path) {
+    std::filesystem::path p(path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec))
+        throw std::runtime_error("API token file is missing");
+    struct stat st {};
+    if (::stat(p.c_str(), &st) != 0)
+        throw std::runtime_error("cannot stat API token file");
+    if (st.st_mode & (S_IRGRP | S_IWGRP | S_IXGRP | S_IROTH | S_IWOTH | S_IXOTH))
+        throw std::runtime_error("API token file is group- or world-readable");
+    std::ifstream in(p);
+    std::string tok((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r' || tok.back() == ' ' || tok.back() == '\t'))
+        tok.pop_back();
+    if (tok.size() < 16)
+        throw std::runtime_error("API token file is invalid");
+    return tok;
+}
+
 std::string load_or_create_api_token(const std::string& path) {
     std::filesystem::path p(path);
     std::error_code ec;
     if (p.has_parent_path())
         std::filesystem::create_directories(p.parent_path(), ec);
-    if (std::filesystem::is_regular_file(p, ec)) {
-        std::ifstream in(p);
-        std::string tok((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r' || tok.back() == ' ' || tok.back() == '\t'))
-            tok.pop_back();
-        if (tok.size() >= 16) {
-            chmod(p.c_str(), S_IRUSR | S_IWUSR);
-            return tok;
-        }
-    }
+    if (std::filesystem::is_regular_file(p, ec))
+        return load_api_token(path);
     std::string tok = random_hex(32);
     std::string tmp = path + ".tmp";
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
@@ -73,7 +84,6 @@ std::string load_or_create_api_token(const std::string& path) {
         std::filesystem::remove(tmp, ec);
         throw std::runtime_error("cannot install api token file");
     }
-    chmod(p.c_str(), S_IRUSR | S_IWUSR);
     return tok;
 }
 

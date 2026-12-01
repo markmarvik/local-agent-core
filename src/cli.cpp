@@ -1,6 +1,7 @@
 #include "cli.hpp"
 
 #include <unistd.h>
+#include <cstdio>
 
 #include <fstream>
 #include <iostream>
@@ -62,7 +63,10 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
         };
         if (a == "--web") cli.web = true;
         else if (a == "--local-only") cli.local_only = true;
-        else if (a == "--bind") cli.bind = next("--bind");
+        else if (a == "--bind") {
+            cli.bind = next("--bind");
+            cli.bind_set = true;
+        }
         else if (a == "--port") {
             try {
                 cli.port = std::stoi(next("--port"));
@@ -115,8 +119,22 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
     }
     if (cli.mode == Cli::Mode::Serve && !cli.port_set)
         cli.port = api_port_from_env();
-    if (cli.mode == Cli::Mode::Serve)
-        cli.bind = "127.0.0.1";
+    if (cli.mode == Cli::Mode::Serve) {
+        bool loop = false;
+        if (cli.bind_set) {
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            char extra = 0;
+            if (std::sscanf(cli.bind.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 &&
+                a == 127 && b < 256 && c < 256 && d < 256)
+                loop = true;
+        }
+        if (cli.bind_set && !loop) {
+            cli.bind_ignored = true;
+            cli.bind = "127.0.0.1";
+        } else if (!cli.bind_set) {
+            cli.bind = "127.0.0.1";
+        }
+    }
     if (cli.local_only) cli.bind = "127.0.0.1";
     if (cli.state_dir.empty()) cli.state_dir = default_state_dir();
     if (cli.mode == Cli::Mode::Task && cli.task == Cli::TaskCmd::None && !cli.help)

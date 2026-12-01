@@ -9,6 +9,7 @@
 #include <thread>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -225,6 +226,13 @@ int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options 
     return 0;
 }
 
+int open_worker_log(const std::string& path) {
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, S_IRUSR | S_IWUSR);
+    if (fd >= 0)
+        ::fchmod(fd, S_IRUSR | S_IWUSR);
+    return fd;
+}
+
 bool spawn_task_worker(const Cli& cli, const std::string& id, const std::string& exe, std::string& err) {
     pid_t pid = ::fork();
     if (pid < 0) {
@@ -235,7 +243,7 @@ bool spawn_task_worker(const Cli& cli, const std::string& id, const std::string&
 
     ::setsid();
     std::string logp = cli.state_dir + "/tasks/" + id + "/worker.log";
-    int logfd = ::open(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    int logfd = open_worker_log(logp);
     int devnull = ::open("/dev/null", O_RDONLY);
     if (devnull >= 0) {
         ::dup2(devnull, STDIN_FILENO);

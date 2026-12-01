@@ -1,11 +1,26 @@
 #pragma once
 
 #include <cstddef>
+#include <stdexcept>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace la {
+
+constexpr std::size_t kMaxHttpBody = 10 * 1024 * 1024;
+
+class HttpError : public std::runtime_error {
+public:
+    HttpError(int status, std::string code, const std::string& message)
+        : std::runtime_error(message), status_(status), code_(std::move(code)) {}
+    int status() const { return status_; }
+    const std::string& code() const { return code_; }
+
+private:
+    int status_ = 400;
+    std::string code_;
+};
 
 // ---- Client-side ----------------------------------------------------------
 

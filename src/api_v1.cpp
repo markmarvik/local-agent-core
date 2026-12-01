@@ -236,6 +236,51 @@ HttpResponse post_approval(const HttpRequest& req, ApiContext& ctx, const std::s
 
 }  // namespace
 
+bool resolve_expected_token(ApiContext& ctx, std::string& expected, HttpResponse& err) {
+    expected = ctx.token;
+    if (!ctx.token_path.empty()) {
+        try {
+            expected = load_api_token(ctx.token_path);
+        } catch (const std::exception&) {
+            err = api_error(500, "token_unreadable", "API token is unavailable");
+            return false;
+        }
+    }
+    if (expected.empty()) {
+        err = unauthorized();
+        return false;
+    }
+    return true;
+}
+
+bool authorize_ctx(const HttpRequest& req, ApiContext& ctx, HttpResponse& err) {
+    std::string expected;
+    if (!resolve_expected_token(ctx, expected, err)) return false;
+    if (!authorize_bearer(req, expected)) {
+        err = unauthorized();
+        return false;
+    }
+    return true;
+}
+
+bool parse_nonneg_ll(const std::string& raw, long long& out) {
+    if (raw.empty()) return false;
+    std::size_t idx = 0;
+    while (idx < raw.size() && (raw[idx] == ' ' || raw[idx] == '\t')) ++idx;
+    if (idx >= raw.size() || raw[idx] == '+' || raw[idx] == '-') return false;
+    try {
+        std::size_t end = 0;
+        long long n = std::stoll(raw.substr(idx), &end);
+        end += idx;
+        while (end < raw.size() && (raw[end] == ' ' || raw[end] == '\t')) ++end;
+        if (end != raw.size() || n < 0) return false;
+        out = n;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool is_api_v1_path(const std::string& path) {
     return path == "/api/v1" || path.rfind("/api/v1/", 0) == 0;
 }
@@ -244,8 +289,28 @@ bool is_sse_path(const std::string& method, const std::string& path) {
     return method == "GET" && path == "/api/v1/events";
 }
 
+bool parse_event_cursor(const HttpRequest& req, long long& since, HttpResponse& err) {
+    since = 0;
+    if (auto v = req.query_arg("since")) {
+        if (!parse_nonneg_ll(*v, since)) {
+            err = api_error(400, "invalid_request", "invalid since");
+            return false;
+        }
+    }
+    if (auto hid = req.header("last-event-id")) {
+        long long n = 0;
+        if (!parse_nonneg_ll(*hid, n)) {
+            err = api_error(400, "invalid_request", "invalid Last-Event-ID");
+            return false;
+        }
+        since = n;
+    }
+    return true;
+}
+
 HttpResponse handle_v1(const HttpRequest& req, ApiContext& ctx) {
-    if (!authorize_bearer(req, ctx.token)) return unauthorized();
+    HttpResponse auth_err;
+    if (!authorize_ctx(req, ctx, auth_err)) return auth_err;
 
     const std::string rest = strip_prefix(req.path);
     const std::string& m = req.method;
@@ -285,18 +350,17 @@ HttpResponse handle_v1(const HttpRequest& req, ApiContext& ctx) {
 }
 
 void stream_sse(int fd, const HttpRequest& req, ApiContext& ctx, std::atomic<bool>& running) {
-    if (!authorize_bearer(req, ctx.token)) {
-        HttpResponse r = unauthorized();
-        std::string out = r.render();
+    HttpResponse pre;
+    if (!authorize_ctx(req, ctx, pre)) {
+        std::string out = pre.render();
         ::write(fd, out.data(), out.size());
         return;
     }
-    long long since = query_since(req);
-    if (auto hid = req.header("last-event-id")) {
-        try {
-            since = std::stoll(*hid);
-        } catch (...) {
-        }
+    long long since = 0;
+    if (!parse_event_cursor(req, since, pre)) {
+        std::string out = pre.render();
+        ::write(fd, out.data(), out.size());
+        return;
     }
     const std::string headers =
         "HTTP/1.1 200 OK\r\n"

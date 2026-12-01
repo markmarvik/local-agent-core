@@ -313,64 +313,103 @@ std::string_view WebServer::embedded_page() {
     return kEmbeddedPage;
 }
 
+bool ipv4_bind_is_loopback(const std::string& addr) {
+    in_addr a {};
+    if (::inet_pton(AF_INET, addr.c_str(), &a) != 1) return false;
+    return (ntohl(a.s_addr) & 0xff000000u) == 0x7f000000u;
+}
+
+bool peer_name_is_loopback(int getpeer_rc, const sockaddr_in& peer) {
+    if (getpeer_rc != 0) return false;
+    if (peer.sin_family != AF_INET) return false;
+    return (ntohl(peer.sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
+}
+
 WebServer::WebServer(WebOptions opts, std::shared_ptr<Agent> agent)
-    : opts_(std::move(opts)), agent_(std::move(agent)) {}
+    : opts_(std::move(opts)),
+      agent_(std::move(agent)),
+      bind_is_loopback_(ipv4_bind_is_loopback(opts_.bind)) {}
 
 WebServer::~WebServer() { stop(); }
 
-bool WebServer::start() {
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) return false;
-
+bool WebServer::listen_on(int& fd, const std::string& bind, int port) {
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
     int one = 1;
-    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(opts_.port));
-    if (inet_pton(AF_INET, opts_.bind.c_str(), &addr.sin_addr) != 1)
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (::inet_pton(AF_INET, bind.c_str(), &addr.sin_addr) != 1) {
+        ::close(fd);
+        fd = -1;
         return false;
     }
-    if (::listen(listen_fd_, 32) != 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        fd = -1;
         return false;
     }
+    if (::listen(fd, 32) != 0) {
+        ::close(fd);
+        fd = -1;
+        return false;
+    }
+    return true;
+}
 
+bool WebServer::start() {
+    if (!listen_on(listen_fd_, opts_.bind, opts_.port)) return false;
+    bind_is_loopback_ = ipv4_bind_is_loopback(opts_.bind);
+    if (api_enabled_ && !bind_is_loopback_) {
+        int port = opts_.api_port;
+        if (port == opts_.port) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+        if (!listen_on(api_listen_fd_, "127.0.0.1", port)) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+        api_port_ = port;
+    }
     running_ = true;
-    accept_thread_ = std::thread([this] { accept_loop(); });
+    accept_thread_ = std::thread([this] { accept_loop(listen_fd_, bind_is_loopback_); });
+    if (api_listen_fd_ >= 0)
+        api_accept_thread_ = std::thread([this] { accept_loop(api_listen_fd_, true); });
     return true;
 }
 
 void WebServer::stop() {
     if (!running_.exchange(false)) return;
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
+    auto close_fd = [](int& fd) {
+        if (fd < 0) return;
+        ::shutdown(fd, SHUT_RDWR);
+        ::close(fd);
+        fd = -1;
+    };
+    close_fd(listen_fd_);
+    close_fd(api_listen_fd_);
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (api_accept_thread_.joinable()) api_accept_thread_.join();
 }
 
-void WebServer::accept_loop() {
+void WebServer::accept_loop(int fd, bool listener_is_loopback) {
     while (running_) {
         sockaddr_in peer{};
         socklen_t len = sizeof(peer);
-        int fd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &len);
-        if (fd < 0) {
-            if (running_) continue;  // interrupted by shutdown
+        int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &len);
+        if (cfd < 0) {
+            if (running_) continue;
             break;
         }
-        std::thread([this, fd] { handle_conn(fd); }).detach();
+        std::thread([this, cfd, listener_is_loopback] { handle_conn(cfd, listener_is_loopback); }).detach();
     }
 }
 
-void WebServer::handle_conn(int fd) {
+void WebServer::handle_conn(int fd, bool listener_is_loopback) {
     timeval tv{};
     tv.tv_sec = opts_.read_timeout_ms / 1000;
     tv.tv_usec = static_cast<suseconds_t>((opts_.read_timeout_ms % 1000) * 1000);
@@ -416,13 +455,8 @@ void WebServer::handle_conn(int fd) {
         HttpRequest req = parse_request(raw);
         sockaddr_in peer{};
         socklen_t plen = sizeof(peer);
-        bool loopback = true;
-        if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen) == 0) {
-            char ip[INET_ADDRSTRLEN] = {};
-            ::inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
-            std::string ips(ip);
-            loopback = (ips == "127.0.0.1");
-        }
+        int gprc = ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen);
+        bool loopback = listener_is_loopback && peer_name_is_loopback(gprc, peer);
         if (api_enabled_ && is_sse_path(req.method, req.path)) {
             if (!loopback) {
                 resp = api_error(403, "forbidden", "API is loopback-only");
@@ -433,8 +467,13 @@ void WebServer::handle_conn(int fd) {
                 return;
             }
         } else {
-            resp = handle(req, loopback);
+            resp = handle(req, loopback, listener_is_loopback);
         }
+    } catch (const HttpError& e) {
+        Json j = Json::object();
+        j.set("error", e.what());
+        j.set("code", e.code());
+        resp = HttpResponse::json(e.status(), j.dump());
     } catch (const std::exception& e) {
         Json j = Json::object();
         j.set("error", e.what());
@@ -454,14 +493,18 @@ void WebServer::handle_conn(int fd) {
 }
 
 HttpResponse WebServer::handle(const HttpRequest& req) {
-    return handle(req, true);
+    return handle(req, true, bind_is_loopback_);
 }
 
 HttpResponse WebServer::handle(const HttpRequest& req, bool loopback) {
+    return handle(req, loopback, bind_is_loopback_);
+}
+
+HttpResponse WebServer::handle(const HttpRequest& req, bool loopback, bool serve_api) {
     const std::string& path = req.path;
 
     if (is_api_v1_path(path)) {
-        if (!loopback)
+        if (!loopback || !serve_api)
             return api_error(403, "forbidden", "API is loopback-only");
         if (!api_enabled_)
             return api_error(503, "unavailable", "API is not configured");

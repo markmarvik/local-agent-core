@@ -10,6 +10,7 @@ namespace la {
 
 bool token_equals(std::string_view a, std::string_view b);
 
+std::string load_api_token(const std::string& path);
 std::string load_or_create_api_token(const std::string& path);
 
 std::optional<std::string> bearer_token(const HttpRequest& req);

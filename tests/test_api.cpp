@@ -1,10 +1,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 #include <vector>
 
 #include "api_auth.hpp"
@@ -221,6 +225,19 @@ static void test_cli_parse() {
     CHECK(serve.mode == Cli::Mode::Serve);
     CHECK_EQ(serve.bind, std::string("127.0.0.1"));
     CHECK_EQ(serve.port, kApiDefaultPort);
+    CHECK(!serve.bind_ignored);
+
+    Cli ignored;
+    st = parse_cli({"serve", "--bind", "0.0.0.0"}, ignored);
+    CHECK(st.ok);
+    CHECK_EQ(ignored.bind, std::string("127.0.0.1"));
+    CHECK(ignored.bind_ignored);
+
+    Cli loopbind;
+    st = parse_cli({"serve", "--bind", "127.0.0.1"}, loopbind);
+    CHECK(st.ok);
+    CHECK_EQ(loopbind.bind, std::string("127.0.0.1"));
+    CHECK(!loopbind.bind_ignored);
 
     Cli bad;
     st = parse_cli({"task"}, bad);
@@ -419,6 +436,132 @@ static void test_auth_and_errors() {
     std::filesystem::remove_all(dir);
 }
 
+
+static void test_review_fail_open() {
+    CHECK(ipv4_bind_is_loopback("127.0.0.1"));
+    CHECK(ipv4_bind_is_loopback("127.1.2.3"));
+    CHECK(!ipv4_bind_is_loopback("0.0.0.0"));
+    CHECK(!ipv4_bind_is_loopback("10.0.0.1"));
+    CHECK(!ipv4_bind_is_loopback("not-an-ip"));
+    CHECK(!ipv4_bind_is_loopback("localhost"));
+
+    sockaddr_in loop{};
+    loop.sin_family = AF_INET;
+    ::inet_pton(AF_INET, "127.0.0.1", &loop.sin_addr);
+    CHECK(peer_name_is_loopback(0, loop));
+    CHECK(!peer_name_is_loopback(-1, loop));
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    ::inet_pton(AF_INET, "10.0.0.1", &remote.sin_addr);
+    CHECK(!peer_name_is_loopback(0, remote));
+
+    auto agent = std::make_shared<Agent>(std::make_shared<LlmClient>(LlmClient::Options{}, std::make_shared<MockTransport>()));
+    WebOptions bad;
+    bad.bind = "not-an-ip";
+    bad.port = 18191;
+    WebServer refused(bad, agent);
+    CHECK(!refused.start());
+    CHECK(!refused.running());
+
+    std::string dir = tmpdir();
+    std::string tokpath = dir + "/api-token";
+    std::string tok = load_or_create_api_token(tokpath);
+    struct stat st {};
+    CHECK(::stat(tokpath.c_str(), &st) == 0);
+    CHECK_EQ(st.st_mode & 0777, static_cast<mode_t>(0600));
+
+    ::chmod(tokpath.c_str(), 0644);
+    bool loose = false;
+    try {
+        load_or_create_api_token(tokpath);
+    } catch (const std::exception&) {
+        loose = true;
+    }
+    CHECK(loose);
+    ::chmod(tokpath.c_str(), 0600);
+
+    auto store = std::make_shared<TaskStore>(dir);
+    auto mt = std::make_shared<MockTransport>();
+    LlmClient::Options o;
+    auto llm = std::make_shared<LlmClient>(o, mt);
+    auto ag = std::make_shared<Agent>(llm);
+    WebOptions lan;
+    lan.bind = "0.0.0.0";
+    lan.port = 0;
+    WebServer lan_server(lan, ag);
+    ApiContext ctx;
+    ctx.store = store;
+    ctx.agent = ag;
+    ctx.token = tok;
+    ctx.token_path = tokpath;
+    ctx.llm_opts = o;
+    ctx.transport = mt;
+    lan_server.set_api_context(ctx);
+    HttpRequest req;
+    req.method = "GET";
+    req.path = "/api/v1/health";
+    req.headers.push_back({"authorization", "Bearer " + tok});
+    auto r = lan_server.handle(req, true);
+    CHECK_EQ(r.status, 403);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("forbidden"));
+
+    WebOptions loc;
+    loc.bind = "127.0.0.1";
+    loc.port = 0;
+    WebServer loc_server(loc, ag);
+    loc_server.set_api_context(ctx);
+    r = loc_server.handle(req, true);
+    CHECK_EQ(r.status, 200);
+
+    std::string rotated(64, 'a');
+    {
+        int fd = ::open(tokpath.c_str(), O_WRONLY | O_TRUNC);
+        CHECK(fd >= 0);
+        ::fchmod(fd, 0600);
+        ::write(fd, rotated.data(), rotated.size());
+        ::close(fd);
+    }
+    r = loc_server.handle(req, true);
+    CHECK_EQ(r.status, 401);
+    HttpRequest req2 = req;
+    req2.headers.clear();
+    req2.headers.push_back({"authorization", "Bearer " + rotated});
+    r = loc_server.handle(req2, true);
+    CHECK_EQ(r.status, 200);
+
+    ::chmod(tokpath.c_str(), 0644);
+    r = loc_server.handle(req2, true);
+    CHECK_EQ(r.status, 500);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("token_unreadable"));
+    ::chmod(tokpath.c_str(), 0600);
+
+    HttpResponse err;
+    long long since = 0;
+    HttpRequest sse;
+    sse.method = "GET";
+    sse.path = "/api/v1/events";
+    sse.headers.push_back({"last-event-id", "abc"});
+    CHECK(!parse_event_cursor(sse, since, err));
+    CHECK_EQ(err.status, 400);
+    sse.headers.clear();
+    sse.headers.push_back({"last-event-id", "-1"});
+    CHECK(!parse_event_cursor(sse, since, err));
+    CHECK_EQ(err.status, 400);
+    sse.headers.clear();
+    sse.headers.push_back({"last-event-id", "7"});
+    CHECK(parse_event_cursor(sse, since, err));
+    CHECK_EQ(since, 7LL);
+
+    std::string logp = dir + "/worker.log";
+    int lfd = open_worker_log(logp);
+    CHECK(lfd >= 0);
+    ::close(lfd);
+    CHECK(::stat(logp.c_str(), &st) == 0);
+    CHECK_EQ(st.st_mode & 0777, static_cast<mode_t>(0600));
+
+    std::filesystem::remove_all(dir);
+}
+
 static void test_worker_unreachable() {
     std::string dir = tmpdir();
     TaskStore store(dir);
@@ -469,6 +612,7 @@ int main() {
     test_idempotency();
     test_approval();
     test_auth_and_errors();
+    test_review_fail_open();
     test_worker_unreachable();
     test_worker_happy_and_approval();
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures

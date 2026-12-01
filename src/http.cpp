@@ -162,8 +162,8 @@ HttpRequest parse_request(const std::string& raw) {
     }
     if (!have_request_line) throw std::runtime_error("bad request: no request line");
 
-    if (body.size() > 10 * 1024 * 1024)
-        throw std::runtime_error("bad request: body too large");
+    if (body.size() > kMaxHttpBody)
+        throw HttpError(413, "payload_too_large", "request body too large");
     req.body = std::move(body);
     return req;
 }
@@ -176,6 +176,7 @@ const char* status_text(int status) {
     switch (status) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 413: return "Payload Too Large";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 500: return "Internal Server Error";

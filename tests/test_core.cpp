@@ -216,6 +216,21 @@ static void test_parse_request_body() {
     CHECK_EQ(r.header("content-type").value_or(""), std::string("application/json"));
 }
 
+static void test_parse_request_body_too_large() {
+    std::string body(kMaxHttpBody + 1, 'x');
+    std::string raw = "POST /api/v1/tasks HTTP/1.1\r\nContent-Length: " + std::to_string(body.size()) +
+                      "\r\n\r\n" + body;
+    bool threw = false;
+    try {
+        parse_request(raw);
+    } catch (const HttpError& e) {
+        threw = true;
+        CHECK_EQ(e.status(), 413);
+        CHECK_EQ(e.code(), std::string("payload_too_large"));
+    }
+    CHECK(threw);
+}
+
 static void test_parse_request_errors() {
     CHECK_THROWS(parse_request(""));
     CHECK_THROWS(parse_request("GET / HTTP/1.1\r\nHost: h\r\n"));  // no terminator
@@ -579,6 +594,7 @@ int main() {
     test_parse_request_basic();
     test_parse_request_body();
     test_parse_request_errors();
+    test_parse_request_body_too_large();
     test_llm_client_happy_path();
     test_llm_client_bad_response_shape_throws();
     test_llm_client_missing_choices_throws();
