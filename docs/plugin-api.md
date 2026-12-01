@@ -245,6 +245,14 @@ SSE stream) returns `400` `invalid_request`.
   `agent.message`, `checkpoint`, `compaction`, `approval.requested`,
   `task.result`, `error`, `llm.usage`
 
+Each time context is actually compacted, the worker emits exactly one
+`compaction` event. `data` includes `agent` (the compacting agent name),
+`subagent_id`, `before_tokens` and `after_tokens` (estimated history
+size), and `compactions` (the agent's cumulative count after this
+compact). The event is emitted wherever the compact happens, including
+inside a model turn; callers must not drop it when a later
+`compact_if_needed` sees no further change.
+
 Each completed model call (success or failure) emits one `llm.usage`
 event. The envelope is the same as other events; `data` holds the call
 record. `seq` and `ts` in `data` match the envelope `seq` and `ts_ms`.

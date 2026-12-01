@@ -260,23 +260,23 @@ void checkpoint(TaskStore& store, WorkItem& item, HarnessState& st, const std::s
     store.append_event(item.id, "checkpoint", ev);
 }
 
-void maybe_compact(TaskStore& store, const WorkItem& item, Agent& agent) {
-    long long before = 0;
-    try {
-        before = agent.state_json().at("context").at("compactions").as_int();
-    } catch (...) {
-    }
-    agent.compact_if_needed();
-    long long after = before;
-    try {
-        after = agent.state_json().at("context").at("compactions").as_int();
-    } catch (...) {
-    }
-    if (after > before) {
+void emit_compactions(TaskStore& store, const WorkItem& item, Agent& agent,
+                     const std::string& subagent_id) {
+    for (const auto& c : agent.take_compactions()) {
         Json ev = Json::object();
-        ev.set("compactions", after);
+        ev.set("agent", c.agent);
+        ev.set("subagent_id", subagent_id);
+        ev.set("before_tokens", c.before_tokens);
+        ev.set("after_tokens", c.after_tokens);
+        ev.set("compactions", c.index);
         store.append_event(item.id, "compaction", ev);
     }
+}
+
+void maybe_compact(TaskStore& store, const WorkItem& item, Agent& agent,
+                   const std::string& subagent_id) {
+    agent.compact_if_needed();
+    emit_compactions(store, item, agent, subagent_id);
 }
 
 void mark_agent(WorkItem& item, const std::string& id, const std::string& status) {
@@ -390,7 +390,8 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
             item.tokens_out += plan_turn.tokens_out;
             hst = parse_plan(plan_turn.reply, item.prompt);
             if (hst.notes.empty()) hst.notes = plan_turn.reply;
-            maybe_compact(store, item, hos);
+            emit_compactions(store, item, hos, "hos");
+            maybe_compact(store, item, hos, "hos");
             checkpoint(store, item, hst, hst.notes.empty() ? "plan ready" : hst.notes);
             fold("Head of Staff", plan_turn.reply);
         }
@@ -496,6 +497,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 item.tokens_in += tr.tokens_in;
                 item.tokens_out += tr.tokens_out;
                 step_result = tr.reply;
+                emit_compactions(store, item, sub, step.id);
                 usage_sid = "hos";
             }
             fold(role_name(step.role), step_result);
@@ -504,7 +506,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
             mark_agent(item, step.id, "done");
             mark_agent(item, "hos", "active");
             hst.next++;
-            maybe_compact(store, item, hos);
+            maybe_compact(store, item, hos, "hos");
             checkpoint(store, item, hst, role_name(step.role) + " finished");
         }
 
@@ -518,6 +520,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
             usage_sid = "hos";
             TurnResult fin = hos.run_turn(ask);
             record_turn_usage(store, item, fin.usage, "hos");
+            emit_compactions(store, item, hos, "hos");
             item.tokens_in += fin.tokens_in;
             item.tokens_out += fin.tokens_out;
             item.result = fin.reply;
@@ -530,7 +533,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                                    : item.result;
             }
             hst.synthesized = true;
-            maybe_compact(store, item, hos);
+            maybe_compact(store, item, hos, "hos");
             checkpoint(store, item, hst, item.summary);
             fold("Head of Staff", fin.reply);
         }

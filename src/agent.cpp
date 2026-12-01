@@ -2,6 +2,7 @@
 #include "model_check.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace la {
 
@@ -101,7 +102,7 @@ TurnResult Agent::run_turn(const std::string& prompt) {
 }
 
 void Agent::compact_history_locked() {
-    // Keep the system prompt plus the most recent kKeepRecent messages.
+    long long before = estimate_history_tokens_locked();
     std::vector<LlmMessage> kept;
     kept.push_back(history_.front());
     std::size_t start = history_.size() - static_cast<std::size_t>(kKeepRecent);
@@ -110,9 +111,16 @@ void Agent::compact_history_locked() {
         kept.push_back(history_[i]);
     history_ = std::move(kept);
     compactions_++;
+    long long after = estimate_history_tokens_locked();
+    pending_compactions_.push_back({name_, before, after, compactions_});
     record_event("compaction", name_, "context compacted (compaction #" +
                   std::to_string(compactions_) + ", kept " +
                   std::to_string(history_.size()) + " messages)");
+}
+
+std::vector<CompactionRecord> Agent::take_compactions() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return std::exchange(pending_compactions_, {});
 }
 
 void Agent::record_event(const std::string& type, const std::string& agent, const std::string& detail) {

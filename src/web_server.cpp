@@ -12,6 +12,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace la {
@@ -366,8 +367,14 @@ bool WebServer::listen_on(int& fd, const std::string& bind, int port) {
     else if (::inet_pton(AF_INET6, bind.c_str(), &v6) == 1) family = AF_INET6;
     else return false;
 
+#if defined(SOCK_CLOEXEC)
+    fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
     fd = ::socket(family, SOCK_STREAM, 0);
+#endif
     if (fd < 0) return false;
+    int fl = ::fcntl(fd, F_GETFD);
+    if (fl >= 0) ::fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     int rc = -1;
@@ -437,15 +444,32 @@ void WebServer::stop() {
 }
 
 void WebServer::accept_loop(int fd, bool listener_is_loopback) {
-    while (running_) {
-        sockaddr_storage peer{};
-        socklen_t len = sizeof(peer);
-        int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &len);
-        if (cfd < 0) {
-            if (running_) continue;
-            break;
+    try {
+        while (running_) {
+            sockaddr_storage peer{};
+            socklen_t len = sizeof(peer);
+#if defined(__linux__)
+            int cfd = ::accept4(fd, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
+#else
+            int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &len);
+            if (cfd >= 0) {
+                int cfl = ::fcntl(cfd, F_GETFD);
+                if (cfl >= 0) ::fcntl(cfd, F_SETFD, cfl | FD_CLOEXEC);
+            }
+#endif
+            if (cfd < 0) {
+                if (running_) continue;
+                break;
+            }
+            std::thread([this, cfd, listener_is_loopback] {
+                try {
+                    handle_conn(cfd, listener_is_loopback);
+                } catch (...) {
+                    ::close(cfd);
+                }
+            }).detach();
         }
-        std::thread([this, cfd, listener_is_loopback] { handle_conn(cfd, listener_is_loopback); }).detach();
+    } catch (...) {
     }
 }
 

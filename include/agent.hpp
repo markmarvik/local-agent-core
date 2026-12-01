@@ -70,6 +70,13 @@ struct TurnResult {
     LlmUsage usage;
 };
 
+struct CompactionRecord {
+    std::string agent;
+    long long before_tokens = 0;
+    long long after_tokens = 0;
+    long long index = 0;
+};
+
 // The "Head of Staff": owns the conversation, dispatches sub-agents,
 // tracks context usage, scheduled tasks and the live event log.
 class Agent {
@@ -99,6 +106,7 @@ public:
     void record_event(const std::string& type, const std::string& agent, const std::string& detail);
     void compact_if_needed();
     void compact_now();
+    std::vector<CompactionRecord> take_compactions();
 
     // Persistence: JSON snapshot of everything the web UI shows.
     Json export_state() const;
@@ -118,6 +126,7 @@ private:
     long long tokens_in_total_ = 0;
     long long tokens_out_total_ = 0;
     long long compactions_ = 0;
+    std::vector<CompactionRecord> pending_compactions_;
     long long next_event_id_ = 1;
     long long next_task_id_ = 1;
     long long created_ms_ = 0;

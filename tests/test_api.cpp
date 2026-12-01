@@ -8,10 +8,14 @@
 #include <thread>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <csignal>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <map>
 #include <vector>
 
 #include "api_auth.hpp"
@@ -1017,6 +1021,369 @@ static void test_web_dashboard_auth_since_and_v6() {
     std::filesystem::remove_all(dir);
 }
 
+
+static std::string lac_bin() {
+    const char* env = std::getenv("LAC_BIN");
+    if (env && env[0] && ::access(env, X_OK) == 0) return env;
+    if (::access("build/local-agent-core", X_OK) == 0) return "build/local-agent-core";
+    if (::access("./local-agent-core", X_OK) == 0) return "./local-agent-core";
+    return {};
+}
+
+static int ephemeral_loopback_port() {
+    for (int i = 0; i < 8; ++i) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return 0;
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return 0;
+        }
+        socklen_t sl = sizeof(addr);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &sl) != 0) {
+            ::close(fd);
+            return 0;
+        }
+        int port = ntohs(addr.sin_port);
+        ::close(fd);
+        if (port > 0 && port != 7688) return port;
+    }
+    return 0;
+}
+
+static bool port_open(int port) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 200000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    ::close(fd);
+    return rc == 0;
+}
+
+static pid_t spawn_logged(const std::vector<std::string>& args, const std::vector<std::string>& envp,
+                          const std::string& logp) {
+    pid_t pid = ::fork();
+    if (pid < 0) return -1;
+    if (pid > 0) return pid;
+    ::setsid();
+    int logfd = ::open(logp.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0600);
+    int devnull = ::open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+        ::dup2(devnull, STDIN_FILENO);
+        ::close(devnull);
+    }
+    if (logfd >= 0) {
+        ::dup2(logfd, STDOUT_FILENO);
+        ::dup2(logfd, STDERR_FILENO);
+        ::close(logfd);
+    }
+    for (const auto& kv : envp) {
+        auto eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        ::setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
+    }
+    std::vector<char*> argv;
+    for (auto& s : const_cast<std::vector<std::string>&>(args)) argv.push_back(s.data());
+    argv.push_back(nullptr);
+    ::execv(args[0].c_str(), argv.data());
+    _exit(127);
+}
+
+static void wait_reap(pid_t pid) {
+    if (pid <= 0) return;
+    int st = 0;
+    for (int i = 0; i < 50; ++i) {
+        pid_t w = ::waitpid(pid, &st, WNOHANG);
+        if (w == pid) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ::kill(pid, SIGKILL);
+    ::waitpid(pid, &st, 0);
+}
+
+static void test_compaction_events() {
+    unset_model_env();
+    setenv("LAC_COMPACT_AT", "16", 1);
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"abcdefghijabcdefghijabcdefghijabcdefghij\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":8,\"total_tokens\":28}}"});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    o.model = "hyperqwen";
+    auto llm = std::make_shared<LlmClient>(o, mt);
+    Agent::Config acfg;
+    acfg.context_tokens = 60000;
+    acfg.compact_at = 16;
+    Agent hos(llm, "Head of Staff", acfg);
+    TurnResult tr = hos.run_turn("Write a plan that is definitely long enough to trip compaction.");
+    CHECK(!tr.reply.empty());
+    auto recs = hos.take_compactions();
+    CHECK(!recs.empty());
+    CHECK(recs[0].agent == "Head of Staff");
+    CHECK(recs[0].before_tokens > 0);
+    CHECK(recs[0].after_tokens > 0);
+    CHECK(recs[0].before_tokens >= recs[0].after_tokens);
+    CHECK(recs[0].index >= 1);
+    auto drained = hos.take_compactions();
+    CHECK(drained.empty());
+
+    set_pi_runner_for_test([](const PiRunOptions& opts) {
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "wrote hello.c";
+        r.session_dir = opts.session_dir;
+        return r;
+    });
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("c", "Write a tiny C program", "", false);
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200, "{\"data\":[{\"id\":\"Qwen3.8-27B\"}]}"});
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\",\\\"plan\\\":[{\\\"id\\\":\\\"research\\\",\\\"role\\\":\\\"research\\\",\\\"prompt\\\":\\\"outline it\\\"},{\\\"id\\\":\\\"code\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"write hello.c\\\"}]}\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":40,\"total_tokens\":52}}"});
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"outline of the work\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}"});
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done writing the utility\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25}}"});
+    LlmClient::Options wo;
+    wo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, wo, mt2), 0);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("done"));
+    auto evs = store.events(item.id, 0, 200);
+    int comps = 0;
+    int hos_comps = 0;
+    std::map<std::string, long long> last_idx;
+    for (const auto& e : evs.events) {
+        if (e.type != "compaction") continue;
+        ++comps;
+        CHECK(e.data.contains("agent"));
+        CHECK(!e.data.at("agent").as_string().empty());
+        CHECK(e.data.contains("subagent_id"));
+        CHECK(e.data.contains("before_tokens"));
+        CHECK(e.data.contains("after_tokens"));
+        CHECK(e.data.at("before_tokens").as_int() >= e.data.at("after_tokens").as_int());
+        CHECK(e.data.at("before_tokens").as_int() > 0);
+        CHECK(e.data.contains("compactions"));
+        const std::string sid = e.data.at("subagent_id").as_string();
+        if (sid == "hos") ++hos_comps;
+        long long idx = e.data.at("compactions").as_int();
+        CHECK(idx > last_idx[sid]);
+        last_idx[sid] = idx;
+    }
+    CHECK(comps >= 1);
+    CHECK(hos_comps >= 1);
+    {
+        std::ifstream in(store.task_dir(item.id) + "/transcript.json");
+        CHECK(in.good());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Json trj = Json::parse(text);
+        long long recorded = trj.at("context").at("compactions").as_int();
+        CHECK_EQ(static_cast<long long>(hos_comps), recorded);
+    }
+    clear_pi_runner_for_test();
+    unsetenv("LAC_COMPACT_AT");
+    std::filesystem::remove_all(dir);
+}
+
+static void test_serve_survives_workers() {
+    std::string bin = lac_bin();
+    CHECK(!bin.empty());
+    if (bin.empty()) return;
+    const char* mock_py = "tests/mock_openai_server.py";
+    if (::access(mock_py, R_OK) != 0) {
+        CHECK(::access(mock_py, R_OK) == 0);
+        return;
+    }
+    std::string dir = tmpdir();
+    std::string stub = dir + "/pi-stub";
+    {
+        std::ofstream out(stub);
+        out << "#!/bin/sh\necho ok\nexit 0\n";
+    }
+    ::chmod(stub.c_str(), 0700);
+    int mock_out[2];
+    CHECK(::pipe(mock_out) == 0);
+    pid_t mock_pid = ::fork();
+    CHECK(mock_pid >= 0);
+    if (mock_pid == 0) {
+        ::dup2(mock_out[1], STDOUT_FILENO);
+        ::close(mock_out[0]);
+        ::close(mock_out[1]);
+        const char* argv[] = {"python3", mock_py, nullptr};
+        ::execvp("python3", const_cast<char**>(argv));
+        _exit(127);
+    }
+    ::close(mock_out[1]);
+    std::string port_s;
+    char buf[64];
+    for (int i = 0; i < 50 && port_s.empty(); ++i) {
+        ssize_t n = ::read(mock_out[0], buf, sizeof(buf));
+        if (n > 0) port_s.append(buf, static_cast<std::size_t>(n));
+        else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    auto nl = port_s.find_first_of(" \r\n");
+    if (nl != std::string::npos) port_s.resize(nl);
+    CHECK(!port_s.empty());
+    int serve_port = ephemeral_loopback_port();
+    CHECK(serve_port > 0);
+    CHECK(serve_port != 7688);
+    std::string token_file = dir + "/api-token";
+    std::string llm = "http://127.0.0.1:" + port_s + "/v1";
+    std::vector<std::string> envp = {
+        "LAC_TOKEN_FILE=" + token_file,
+        "LAC_API_PORT=" + std::to_string(serve_port),
+        "LAC_PI_BIN=" + stub,
+        "LAC_PI_TIMEOUT=5000",
+        "LAC_MODEL=",
+        "LAC_COMPACT_AT=16",
+    };
+    std::vector<std::string> args = {
+        bin, "--state-dir", dir, "--timeout", "10000", "--llm-url", llm,
+        "--port", std::to_string(serve_port), "--bind", "127.0.0.1", "serve"};
+    pid_t serve_pid = spawn_logged(args, envp, dir + "/serve.log");
+    CHECK(serve_pid > 0);
+    bool up = false;
+    for (int i = 0; i < 80; ++i) {
+        if (port_open(serve_port) && std::filesystem::exists(token_file)) {
+            up = true;
+            break;
+        }
+        if (serve_pid > 0 && ::waitpid(serve_pid, nullptr, WNOHANG) == serve_pid) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    CHECK(up);
+    auto token = [&]() {
+        std::ifstream in(token_file);
+        std::string s;
+        std::getline(in, s);
+        return s;
+    };
+    auto api = [&](const std::string& method, const std::string& path,
+                   const std::string& body = {}) -> std::pair<int, Json> {
+        std::string tok = token();
+        std::vector<std::pair<std::string, std::string>> hdrs = {
+            {"Authorization", "Bearer " + tok},
+            {"Accept", "application/json"},
+        };
+        if (!body.empty()) hdrs.push_back({"Content-Type", "application/json"});
+        SocketTransport tp(3000);
+        auto resp = tp.request("127.0.0.1", serve_port, method, path, hdrs, body);
+        if (!resp) return {0, Json::object()};
+        Json j;
+        try {
+            j = Json::parse(resp->body.empty() ? "{}" : resp->body);
+        } catch (...) {
+            j = Json::object();
+        }
+        return {resp->status, j};
+    };
+    auto serve_alive = [&]() {
+        if (serve_pid <= 0) return false;
+        if (::kill(serve_pid, 0) != 0) return false;
+        return port_open(serve_port) && api("GET", "/api/v1/health").first == 200;
+    };
+    CHECK(api("GET", "/api/v1/health").first == 200);
+
+    auto submit_ok = [&](const std::string& title) -> std::string {
+        std::string body = std::string("{\"title\":\"") + title +
+                           "\",\"prompt\":\"say ok\"}";
+        auto r = api("POST", "/api/v1/tasks", body);
+        CHECK(r.first == 201 || r.first == 200);
+        return r.second.at("id").as_string();
+    };
+    auto wait_state = [&](const std::string& id, const std::string& want) -> std::string {
+        std::string st;
+        for (int i = 0; i < 80; ++i) {
+            auto r = api("GET", "/api/v1/tasks/" + id);
+            if (r.first == 200) st = r.second.at("state").as_string();
+            if (st == want || st == "failed" || st == "canceled") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        return st;
+    };
+
+    std::string a = submit_ok("one");
+    CHECK_EQ(wait_state(a, "done"), std::string("done"));
+    CHECK(serve_alive());
+    std::string b = submit_ok("two");
+    CHECK_EQ(wait_state(b, "done"), std::string("done"));
+    CHECK(serve_alive());
+
+    auto paused = api("POST", "/api/v1/tasks",
+                      "{\"title\":\"hold\",\"prompt\":\"say ok\",\"require_approval\":true}");
+    CHECK(paused.first == 201 || paused.first == 200);
+    std::string cid = paused.second.at("id").as_string();
+    std::string hold = wait_state(cid, "waiting_approval");
+    if (hold != "waiting_approval") hold = wait_state(cid, "running");
+    auto can = api("POST", "/api/v1/tasks/" + cid + "/cancel", "{}");
+    CHECK(can.first == 200 || can.first == 409);
+    wait_state(cid, "canceled");
+    CHECK(serve_alive());
+
+    std::string d = submit_ok("three");
+    std::string dstate = "queued";
+    for (int i = 0; i < 40; ++i) {
+        auto r = api("GET", "/api/v1/tasks/" + d);
+        if (r.first == 200) dstate = r.second.at("state").as_string();
+        long long wpid = 0;
+        std::ifstream pin(dir + "/tasks/" + d + "/task.json");
+        if (pin) {
+            std::string text((std::istreambuf_iterator<char>(pin)), std::istreambuf_iterator<char>());
+            try {
+                wpid = Json::parse(text).at("pid").as_int();
+            } catch (...) {
+            }
+        }
+        if (wpid > 0 && dstate == "running") {
+            ::kill(static_cast<pid_t>(wpid), SIGKILL);
+            break;
+        }
+        if (dstate == "done" || dstate == "failed" || dstate == "canceled") break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    wait_state(d, "failed");
+    CHECK(serve_alive());
+
+    CHECK(::kill(serve_pid, SIGCHLD) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(serve_alive());
+
+    std::string e = submit_ok("four");
+    CHECK_EQ(wait_state(e, "done"), std::string("done"));
+    CHECK(serve_alive());
+
+    if (serve_pid > 0) {
+        ::kill(serve_pid, SIGTERM);
+        wait_reap(serve_pid);
+    }
+    if (mock_pid > 0) {
+        ::kill(mock_pid, SIGTERM);
+        wait_reap(mock_pid);
+    }
+    ::close(mock_out[0]);
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     test_model_check();
     test_model_unreachable();
@@ -1031,6 +1398,8 @@ int main() {
     test_worker_happy_and_approval();
     test_llm_usage();
     test_web_dashboard_auth_since_and_v6();
+    test_compaction_events();
+    test_serve_survives_workers();
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;

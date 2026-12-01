@@ -10,6 +10,9 @@
 #include <thread>
 #include <vector>
 
+#include <cerrno>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "agent.hpp"
@@ -28,6 +31,34 @@ namespace {
 std::atomic<bool> g_stop{false};
 
 void on_signal(int) { g_stop = true; }
+
+void on_sigchld(int) {
+    int saved = errno;
+    while (::waitpid(-1, nullptr, WNOHANG) > 0) {
+    }
+    errno = saved;
+}
+
+void install_serve_signals() {
+    struct sigaction chld{};
+    chld.sa_handler = on_sigchld;
+    sigemptyset(&chld.sa_mask);
+    chld.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &chld, nullptr);
+
+    struct sigaction stop{};
+    stop.sa_handler = on_signal;
+    sigemptyset(&stop.sa_mask);
+    stop.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &stop, nullptr);
+    sigaction(SIGTERM, &stop, nullptr);
+
+    struct sigaction pipe{};
+    pipe.sa_handler = SIG_IGN;
+    sigemptyset(&pipe.sa_mask);
+    pipe.sa_flags = SA_RESTART;
+    sigaction(SIGPIPE, &pipe, nullptr);
+}
 
 int fail_json(int code, const std::string& err, const std::string& key = "invalid_request") {
     la::Json j = la::Json::object();
@@ -160,6 +191,7 @@ int cmd_run(const la::Cli& cli) {
 }
 
 int run_server(const la::Cli& cli) {
+    install_serve_signals();
     auto opts = llm_opts_from_cli(cli);
     auto transport = std::make_shared<la::SocketTransport>(cli.timeout_ms);
     auto llm = std::make_shared<la::LlmClient>(opts, transport);
@@ -232,8 +264,6 @@ int run_server(const la::Cli& cli) {
             la::spawn_task_worker(spawn_cli, t.id, exe, err);
         }
     }
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
     if (server.api_on_separate_listener()) {
         std::cout << "[web] UI started; Head of Staff API on http://127.0.0.1:" << server.api_port()
                   << "/api/v1\n";
