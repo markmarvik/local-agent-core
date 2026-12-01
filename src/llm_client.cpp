@@ -363,6 +363,17 @@ LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) 
         Json body = Json::object();
         body.set("model", opts_.model);
         body.set("messages", std::move(msgs));
+        long long max_tok = opts_.max_tokens;
+        if (max_tok <= 0) {
+            if (const char* v = std::getenv("LAC_LLM_MAX_TOKENS")) {
+                try {
+                    long long n = std::stoll(v);
+                    if (n > 0) max_tok = n;
+                } catch (...) {
+                }
+            }
+        }
+        if (max_tok > 0) body.set("max_tokens", max_tok);
         if (stream) {
             body.set("stream", true);
             Json so = Json::object();

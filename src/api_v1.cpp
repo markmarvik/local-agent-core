@@ -4,6 +4,7 @@
 #include "api_auth.hpp"
 #include "git_work.hpp"
 #include "model_check.hpp"
+#include "model_select.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -104,6 +105,7 @@ HttpResponse health(ApiContext& ctx) {
     feats.push_back("diff");
     feats.push_back("rerun");
     feats.push_back("attachments");
+    feats.push_back("model_select");
     j.set("features", std::move(feats));
     return ok_json(j);
 }
@@ -252,17 +254,80 @@ bool save_attachments(const std::string& dir, const std::vector<AttachmentIn>& f
     return true;
 }
 
-HttpResponse post_rerun(ApiContext& ctx, const std::string& id) {
+
+bool parse_positive_int(const Json& body, const char* key, long long& out, HttpResponse& err) {
+    out = 0;
+    if (!body.contains(key) || body.at(key).is_null()) return true;
+    if (!body.at(key).is_number()) {
+        err = api_error(422, "invalid_request", std::string(key) + " must be a positive integer");
+        return false;
+    }
+    long long n = body.at(key).as_int();
+    if (n < 1 || body.at(key).as_number() != static_cast<double>(n)) {
+        err = api_error(422, "invalid_request", std::string(key) + " must be a positive integer");
+        return false;
+    }
+    out = n;
+    return true;
+}
+
+bool parse_model_field(const Json& body, ApiContext& ctx, std::optional<std::string>& out, HttpResponse& err) {
+    out.reset();
+    if (!body.contains("model") || body.at("model").is_null()) return true;
+    if (!body.at("model").is_string()) {
+        err = api_error(422, "invalid_request", "model must be a string");
+        return false;
+    }
+    std::string id = body.at("model").as_string();
+    if (id.empty()) return true;
+    std::string code, msg;
+    if (!validate_model_id(id, ctx.transport.get(), ctx.llm_opts, code, msg)) {
+        err = api_error(422, code.empty() ? "invalid_request" : code, msg);
+        return false;
+    }
+    out = std::move(id);
+    return true;
+}
+
+bool parse_thinking_field(const Json& body, std::optional<bool>& off, HttpResponse& err) {
+    off.reset();
+    if (!body.contains("thinking") || body.at("thinking").is_null()) return true;
+    if (!body.at("thinking").is_bool()) {
+        err = api_error(422, "invalid_request", "thinking must be a boolean");
+        return false;
+    }
+    off = !body.at("thinking").as_bool();
+    return true;
+}
+
+void apply_task_options(WorkItem& item, const std::optional<std::string>& model, long long max_calls,
+                        long long max_tokens, long long max_prompt_tokens, const std::optional<bool>& thinking_off) {
+    if (model) item.model = *model;
+    if (max_calls > 0) item.max_calls = max_calls;
+    if (max_tokens > 0) item.max_tokens = max_tokens;
+    if (max_prompt_tokens > 0) item.max_prompt_tokens = max_prompt_tokens;
+    if (thinking_off && *thinking_off) item.thinking_off = true;
+}
+
+HttpResponse post_rerun(const HttpRequest& req, ApiContext& ctx, const std::string& id) {
     auto item = ctx.store->load(id);
     if (!item) return api_error(404, "not_found", "task not found");
     if (item->prompt.empty())
         return api_error(422, "invalid_request", "original task has no prompt");
+    Json body;
+    HttpResponse err;
+    if (!parse_object(req.body, body, err)) return err;
+    std::optional<std::string> model;
+    if (!parse_model_field(body, ctx, model, err)) return err;
     WorkItem next = ctx.store->create(item->title, item->prompt, "", item->require_approval, item->cwd,
                                       item->project);
-    if (item->supervise) {
-        next.supervise = true;
-        ctx.store->save(next);
-    }
+    next.supervise = item->supervise;
+    next.model = model ? *model : item->model;
+    next.max_calls = item->max_calls;
+    next.max_tokens = item->max_tokens;
+    next.max_prompt_tokens = item->max_prompt_tokens;
+    next.thinking_off = item->thinking_off;
+    ctx.store->save(next);
     if (ctx.spawn) ctx.spawn(next.id);
     auto saved = ctx.store->load(next.id);
     return ok_json(ctx.store->public_json(saved ? *saved : next), 201);
@@ -322,8 +387,11 @@ HttpResponse post_schedule(const HttpRequest& req, ApiContext& ctx) {
     if (body.contains("require_approval") && !body.at("require_approval").is_null() &&
         !body.at("require_approval").is_bool())
         return api_error(422, "invalid_request", "require_approval must be a boolean");
+    std::optional<std::string> model;
+    if (!parse_model_field(body, ctx, model, err)) return err;
     std::string code, msg;
-    auto s = ctx.schedules->create(title, prompt, cron, cwd, enabled, require_approval, code, msg);
+    auto s = ctx.schedules->create(title, prompt, cron, cwd, enabled, require_approval,
+                                   model ? *model : std::string(), code, msg);
     if (!s) {
         int status = (code == "invalid_cron" || code == "invalid_request" || code == "schedule_limit")
                          ? 422
@@ -348,7 +416,7 @@ HttpResponse post_schedule_verb(const HttpRequest& req, ApiContext& ctx, const s
     else if (verb == "delete")
         s = ctx.schedules->remove(id, code, msg);
     else if (verb == "update") {
-        std::optional<std::string> title, prompt, cron, cwd;
+        std::optional<std::string> title, prompt, cron, cwd, model;
         std::optional<bool> enabled, require_approval;
         if (body.contains("title")) {
             if (!body.at("title").is_string() && !body.at("title").is_null())
@@ -385,7 +453,8 @@ HttpResponse post_schedule_verb(const HttpRequest& req, ApiContext& ctx, const s
                 return api_error(422, "invalid_request", "require_approval must be a boolean");
             require_approval = body.at("require_approval").as_bool();
         }
-        s = ctx.schedules->update(id, title, prompt, cron, cwd, enabled, require_approval, code, msg);
+        if (!parse_model_field(body, ctx, model, err)) return err;
+        s = ctx.schedules->update(id, title, prompt, cron, cwd, enabled, require_approval, model, code, msg);
     } else {
         return api_error(404, "not_found", "unknown schedule path");
     }
@@ -447,6 +516,15 @@ HttpResponse create_task(const HttpRequest& req, ApiContext& ctx) {
     HttpResponse att_err;
     if (!parse_attachments(body, files, att_err)) return att_err;
 
+    std::optional<std::string> model;
+    if (!parse_model_field(body, ctx, model, err)) return err;
+    long long max_calls = 0, max_tokens = 0, max_prompt_tokens = 0;
+    if (!parse_positive_int(body, "max_calls", max_calls, err)) return err;
+    if (!parse_positive_int(body, "max_tokens", max_tokens, err)) return err;
+    if (!parse_positive_int(body, "max_prompt_tokens", max_prompt_tokens, err)) return err;
+    std::optional<bool> thinking_off;
+    if (!parse_thinking_field(body, thinking_off, err)) return err;
+
     auto idem = req.header("idempotency-key");
     std::string key = idem ? *idem : "";
     if (!key.empty() && !TaskStore::valid_idempotency_key(key))
@@ -463,10 +541,10 @@ HttpResponse create_task(const HttpRequest& req, ApiContext& ctx) {
     }
 
     WorkItem item = ctx.store->create(title, prompt, parent_id, require_approval, cwd, project);
-    if (supervise) {
-        item.supervise = true;
+    if (supervise) item.supervise = true;
+    apply_task_options(item, model, max_calls, max_tokens, max_prompt_tokens, thinking_off);
+    if (supervise || model || max_calls || max_tokens || max_prompt_tokens || (thinking_off && *thinking_off))
         ctx.store->save(item);
-    }
     HttpResponse save_err;
     if (!save_attachments(ctx.store->task_dir(item.id), files, save_err)) return save_err;
     if (!key.empty()) ctx.store->remember_idempotency(key, req.body, item.id);
@@ -654,7 +732,7 @@ HttpResponse handle_v1(const HttpRequest& req, ApiContext& ctx) {
         if (m == "POST" && verb == "resume") return post_pause(ctx, id, false);
         if (m == "POST" && verb == "approve") return post_approval(req, ctx, id, true);
         if (m == "POST" && verb == "deny") return post_approval(req, ctx, id, false);
-        if (m == "POST" && verb == "rerun") return post_rerun(ctx, id);
+        if (m == "POST" && verb == "rerun") return post_rerun(req, ctx, id);
         if (m == "GET" && !verb.empty()) return api_error(404, "not_found", "unknown task path");
         if (m == "POST" && verb.empty()) return api_error(405, "method_not_allowed", "use a control verb");
         return api_error(405, "method_not_allowed", "method not allowed");

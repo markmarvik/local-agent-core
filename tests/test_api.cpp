@@ -148,6 +148,11 @@ static void unset_model_env() {
     unsetenv("LAC_MODEL_ALLOWLIST");
     unsetenv("LAC_CONTEXT_LEN");
     unsetenv("LAC_COMPACT_AT");
+    unsetenv("LAC_COMPANION_URL");
+    unsetenv("LAC_COMPANION_TOKEN");
+    unsetenv("LAC_LLM_MAX_TOKENS");
+    unsetenv("LAC_TASK_MAX_CALLS");
+    unsetenv("LAC_TASK_MAX_PROMPT_TOKENS");
 }
 
 static void test_model_check() {
@@ -1776,6 +1781,10 @@ static int run_parallel_chats(const std::string& url) {
 
 static void test_llm_semaphore() {
     std::string dir = tmpdir();
+    const char* prev_slot = std::getenv("LAC_LLM_SLOT_DIR");
+    std::string slot_saved = prev_slot ? prev_slot : "";
+    const char* prev_n = std::getenv("LAC_MAX_CONCURRENT_LLM");
+    std::string n_saved = prev_n ? prev_n : "";
     setenv("LAC_LLM_SLOT_DIR", dir.c_str(), 1);
     unsetenv("LAC_MAX_CONCURRENT_LLM");
     CHECK_EQ(max_concurrent_llm(), 1);
@@ -1803,8 +1812,10 @@ static void test_llm_semaphore() {
         ::waitpid(child, &st, 0);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
-    unsetenv("LAC_MAX_CONCURRENT_LLM");
-    unsetenv("LAC_LLM_SLOT_DIR");
+    if (n_saved.empty()) unsetenv("LAC_MAX_CONCURRENT_LLM");
+    else setenv("LAC_MAX_CONCURRENT_LLM", n_saved.c_str(), 1);
+    if (slot_saved.empty()) unsetenv("LAC_LLM_SLOT_DIR");
+    else setenv("LAC_LLM_SLOT_DIR", slot_saved.c_str(), 1);
     std::filesystem::remove_all(dir);
 }
 
@@ -2971,6 +2982,7 @@ static void test_health_features_and_state() {
     CHECK(std::find(got.begin(), got.end(), "diff") != got.end());
     CHECK(std::find(got.begin(), got.end(), "rerun") != got.end());
     CHECK(std::find(got.begin(), got.end(), "attachments") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "model_select") != got.end());
 
     r = e.call("GET", "/api/v1/state", "");
     CHECK_EQ(r.status, 200);
@@ -3420,7 +3432,247 @@ print(json.dumps({"type": "message_end", "message": {"role": "assistant", "conte
     std::filesystem::remove_all(dir);
 }
 
+
+static std::string write_pi_models(const std::string& dir) {
+    std::string path = dir + "/models.json";
+    std::ofstream out(path);
+    out << R"JSON({"providers":{"hyperqwen":{"models":[
+        {"id":"hyperqwen","name":"HyperQwen"},
+        {"id":"swift","name":"Swift"},
+        {"id":"base","name":"Base"},
+        {"id":"ghost","name":"Ghost","enabled":false}
+    ]}}})JSON";
+    return path;
+}
+
+static void test_model_select_and_rerun() {
+    unset_model_env();
+    PitabEnv e;
+    std::string models = write_pi_models(e.dir);
+    setenv("LAC_PI_MODELS", models.c_str(), 1);
+    setenv("LAC_COMPANION_URL", "http://127.0.0.1:1", 1);
+
+    auto r = e.call("POST", "/api/v1/tasks",
+                    "{\"prompt\":\"go\",\"model\":\"swift\",\"thinking\":false,\"max_calls\":8,"
+                    "\"max_tokens\":1024,\"max_prompt_tokens\":5000}");
+    CHECK_EQ(r.status, 201);
+    Json t = Json::parse(r.body);
+    CHECK_EQ(t.at("model").as_string(), std::string("swift"));
+    CHECK_EQ(t.at("thinking").as_bool(), false);
+    CHECK_EQ(t.at("max_calls").as_int(), 8);
+    CHECK_EQ(t.at("max_tokens").as_int(), 1024);
+    CHECK_EQ(t.at("max_prompt_tokens").as_int(), 5000);
+    std::string id = t.at("id").as_string();
+    auto loaded = e.store->load(id);
+    CHECK(loaded.has_value());
+    CHECK(loaded->thinking_off);
+    CHECK_EQ(loaded->model, std::string("swift"));
+
+    r = e.call("POST", "/api/v1/tasks/" + id + "/rerun", "{}");
+    CHECK_EQ(r.status, 201);
+    Json again = Json::parse(r.body);
+    CHECK_EQ(again.at("model").as_string(), std::string("swift"));
+    CHECK_EQ(again.at("thinking").as_bool(), false);
+    CHECK_EQ(again.at("max_tokens").as_int(), 1024);
+    CHECK(again.at("id").as_string() != id);
+
+    r = e.call("POST", "/api/v1/tasks/" + id + "/rerun", "{\"model\":\"base\"}");
+    CHECK_EQ(r.status, 201);
+    CHECK_EQ(Json::parse(r.body).at("model").as_string(), std::string("base"));
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"go\",\"model\":\"nope\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("unknown_model"));
+    CHECK(Json::parse(r.body).contains("error"));
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"go\",\"model\":\"ghost\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("model_disabled"));
+
+    r = e.call("POST", "/api/v1/schedules",
+               "{\"prompt\":\"nightly\",\"cron\":\"0 10 * * *\",\"model\":\"swift\"}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    CHECK_EQ(s.at("model").as_string(), std::string("swift"));
+    r = e.call("POST", "/api/v1/schedules/" + s.at("id").as_string() + "/update", "{\"model\":\"base\"}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("model").as_string(), std::string("base"));
+    r = e.call("POST", "/api/v1/schedules",
+               "{\"prompt\":\"bad\",\"cron\":\"0 10 * * *\",\"model\":\"ghost\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("model_disabled"));
+
+    unsetenv("LAC_PI_MODELS");
+    unsetenv("LAC_COMPANION_URL");
+}
+
+static void test_pi_gets_task_model_and_thinking() {
+    unset_model_env();
+    clear_pi_runner_for_test();
+    std::string dir = tmpdir();
+    std::filesystem::create_directories(dir + "/work");
+    std::string got_model, got_thinking;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        got_model = o.model;
+        got_thinking = o.thinking;
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "ok";
+        return r;
+    });
+    TaskStore store(dir);
+    auto item = store.create("m", "write a file", "", false, dir + "/work", "");
+    item.model = "swift";
+    item.thinking_off = true;
+    store.save(item);
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\","
+        "\\\"plan\\\":[{\\\"id\\\":\\\"code1\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"do it\\\"}]}\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, lo, mt), 0);
+    CHECK_EQ(got_model, std::string("swift"));
+    CHECK_EQ(got_thinking, std::string("off"));
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->model, std::string("swift"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_budget_and_pi_progress() {
+    unset_model_env();
+    clear_pi_runner_for_test();
+    std::string dir = tmpdir();
+    std::filesystem::create_directories(dir + "/work");
+    set_pi_runner_for_test([](const PiRunOptions& o) {
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "ok";
+        if (o.on_usage) {
+            LlmUsage u;
+            u.call_id = "pi-1";
+            u.prompt_tokens = 100;
+            u.completion_tokens = 10;
+            u.total_tokens = 110;
+            o.on_usage(u);
+        }
+        if (o.on_tick) o.on_tick();
+        return r;
+    });
+    TaskStore store(dir);
+    auto item = store.create("budget", "write a file", "", false, dir + "/work", "");
+    item.max_calls = 2;
+    store.save(item);
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\","
+        "\\\"plan\\\":[{\\\"id\\\":\\\"code1\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"do it\\\"}]}\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":4,\"total_tokens\":20}}"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    int rc = run_task_worker(store, item.id, lo, mt);
+    CHECK_EQ(rc, 1);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("failed"));
+    CHECK_EQ(done->error_code, std::string("budget_exceeded"));
+    auto ev = store.events(item.id, 0, 100);
+    bool saw_budget = false, saw_progress = false;
+    for (const auto& e : ev.events) {
+        if (e.type == "error" && e.data.at("code").as_string() == "budget_exceeded") saw_budget = true;
+        if (e.type == "pi.progress") saw_progress = true;
+    }
+    CHECK(saw_budget);
+    CHECK(saw_progress);
+
+    auto item2 = store.create("tokcap", "just answer", "", false);
+    item2.max_prompt_tokens = 50;
+    store.save(item2);
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"ok\\\","
+        "\\\"answer\\\":\\\"hi\\\"}\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":2,\"total_tokens\":82}}"});
+    CHECK_EQ(run_task_worker(store, item2.id, lo, mt2), 1);
+    auto failed = store.load(item2.id);
+    CHECK(failed.has_value());
+    CHECK_EQ(failed->state, std::string("failed"));
+    CHECK_EQ(failed->error_code, std::string("budget_exceeded"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_llm_max_tokens_in_chat_body() {
+    unset_model_env();
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    o.model = "hyperqwen";
+    LlmClient llm(o, mt);
+    (void)llm.chat_detailed({{"user", "hi"}});
+    Json sent = Json::parse(mt->last_body);
+    CHECK(!sent.contains("max_tokens"));
+
+    setenv("LAC_LLM_MAX_TOKENS", "2048", 1);
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"});
+    LlmClient llm2(o, mt2);
+    (void)llm2.chat_detailed({{"user", "hi"}});
+    CHECK_EQ(Json::parse(mt2->last_body).at("max_tokens").as_int(), 2048);
+
+    o.max_tokens = 512;
+    auto mt3 = std::make_shared<MockTransport>();
+    mt3->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"});
+    LlmClient llm3(o, mt3);
+    (void)llm3.chat_detailed({{"user", "hi"}});
+    CHECK_EQ(Json::parse(mt3->last_body).at("max_tokens").as_int(), 512);
+    unsetenv("LAC_LLM_MAX_TOKENS");
+
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("caps", "just answer", "", false);
+    item.max_tokens = 777;
+    store.save(item);
+    auto mt4 = std::make_shared<MockTransport>();
+    mt4->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt4->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"direct\\\":true,"
+        "\\\"answer\\\":\\\"hi\\\"}\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, lo, mt4), 0);
+    CHECK_EQ(Json::parse(mt4->last_body).at("max_tokens").as_int(), 777);
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
+
     test_model_check();
     test_model_unreachable();
     test_cli_parse();
@@ -3469,6 +3721,10 @@ int main() {
     test_usage_updates_after_each_call();
     test_git_ignores_hooks_aliases_and_external();
     test_schedule_limit();
+    test_model_select_and_rerun();
+    test_pi_gets_task_model_and_thinking();
+    test_budget_and_pi_progress();
+    test_llm_max_tokens_in_chat_body();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";

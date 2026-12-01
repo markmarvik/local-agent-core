@@ -19,6 +19,7 @@ struct Schedule {
     std::string cwd;
     bool enabled = true;
     bool require_approval = false;
+    std::string model;
     long long next_run_ms = 0;
     long long last_run_ms = 0;
     std::string last_task_id;
@@ -37,12 +38,14 @@ public:
     std::optional<Schedule> load(const std::string& id) const;
     std::optional<Schedule> create(const std::string& title, const std::string& prompt,
                                    const std::string& cron, const std::string& cwd, bool enabled,
-                                   bool require_approval, std::string& err_code, std::string& err_msg);
+                                   bool require_approval, const std::string& model, std::string& err_code,
+                                   std::string& err_msg);
     std::optional<Schedule> update(const std::string& id, const std::optional<std::string>& title,
                                    const std::optional<std::string>& prompt,
                                    const std::optional<std::string>& cron,
                                    const std::optional<std::string>& cwd, const std::optional<bool>& enabled,
-                                   const std::optional<bool>& require_approval, std::string& err_code,
+                                   const std::optional<bool>& require_approval,
+                                   const std::optional<std::string>& model, std::string& err_code,
                                    std::string& err_msg);
     std::optional<Schedule> set_enabled(const std::string& id, bool enabled, std::string& err_code,
                                         std::string& err_msg);

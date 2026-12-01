@@ -91,6 +91,7 @@ Json ScheduleStore::to_json(const Schedule& s) const {
     j.set("cwd", s.cwd);
     j.set("enabled", s.enabled);
     j.set("require_approval", s.require_approval);
+    j.set("model", s.model);
     j.set("next_run_ms", s.next_run_ms);
     j.set("last_run_ms", s.last_run_ms);
     j.set("last_task_id", s.last_task_id);
@@ -109,6 +110,7 @@ Schedule ScheduleStore::from_json(const Json& j) const {
     s.cwd = j.at("cwd").as_string();
     s.enabled = j.at("enabled").as_bool(true);
     s.require_approval = j.at("require_approval").as_bool(false);
+    s.model = j.at("model").as_string();
     s.next_run_ms = j.at("next_run_ms").as_int();
     s.last_run_ms = j.at("last_run_ms").as_int();
     s.last_task_id = j.at("last_task_id").as_string();
@@ -130,6 +132,10 @@ Json ScheduleStore::public_json(const Schedule& s) const {
         j.set("cwd", s.cwd);
     j.set("enabled", s.enabled);
     j.set("require_approval", s.require_approval);
+    if (s.model.empty())
+        j.set("model", nullptr);
+    else
+        j.set("model", s.model);
     j.set("next_run_ms", s.next_run_ms);
     if (s.last_run_ms == 0)
         j.set("last_run_ms", nullptr);
@@ -203,8 +209,8 @@ std::optional<Schedule> ScheduleStore::load(const std::string& id) const {
 
 std::optional<Schedule> ScheduleStore::create(const std::string& title, const std::string& prompt,
                                               const std::string& cron, const std::string& cwd, bool enabled,
-                                              bool require_approval, std::string& err_code,
-                                              std::string& err_msg) {
+                                              bool require_approval, const std::string& model,
+                                              std::string& err_code, std::string& err_msg) {
     err_code.clear();
     err_msg.clear();
     if (prompt.empty()) {
@@ -241,6 +247,7 @@ std::optional<Schedule> ScheduleStore::create(const std::string& title, const st
     s.cwd = cwd;
     s.enabled = enabled;
     s.require_approval = require_approval;
+    s.model = model;
     s.created_ms = current_now_ms();
     s.updated_ms = s.created_ms;
     if (!recompute_next(s, s.created_ms, err_code, err_msg)) return std::nullopt;
@@ -253,7 +260,8 @@ std::optional<Schedule> ScheduleStore::update(const std::string& id, const std::
                                               const std::optional<std::string>& cron,
                                               const std::optional<std::string>& cwd,
                                               const std::optional<bool>& enabled,
-                                              const std::optional<bool>& require_approval, std::string& err_code,
+                                              const std::optional<bool>& require_approval,
+                                              const std::optional<std::string>& model, std::string& err_code,
                                               std::string& err_msg) {
     err_code.clear();
     err_msg.clear();
@@ -295,6 +303,7 @@ std::optional<Schedule> ScheduleStore::update(const std::string& id, const std::
     bool was_enabled = s.enabled;
     if (enabled) s.enabled = *enabled;
     if (require_approval) s.require_approval = *require_approval;
+    if (model) s.model = *model;
     s.updated_ms = current_now_ms();
     if (cron_changed || (!was_enabled && s.enabled)) {
         if (!recompute_next(s, s.updated_ms, err_code, err_msg)) return std::nullopt;
@@ -305,8 +314,8 @@ std::optional<Schedule> ScheduleStore::update(const std::string& id, const std::
 
 std::optional<Schedule> ScheduleStore::set_enabled(const std::string& id, bool enabled, std::string& err_code,
                                                    std::string& err_msg) {
-    return update(id, std::nullopt, std::nullopt, std::nullopt, std::nullopt, enabled, std::nullopt, err_code,
-                  err_msg);
+    return update(id, std::nullopt, std::nullopt, std::nullopt, std::nullopt, enabled, std::nullopt, std::nullopt,
+                  err_code, err_msg);
 }
 
 std::optional<Schedule> ScheduleStore::remove(const std::string& id, std::string& err_code, std::string& err_msg) {
@@ -351,6 +360,10 @@ int ScheduleStore::fire_due(TaskStore& tasks, long long now_ms, const std::funct
     int n = 0;
     for (auto& s : due) {
         WorkItem item = tasks.create(s.title, s.prompt, "", s.require_approval, s.cwd, "", s.id);
+        if (!s.model.empty()) {
+            item.model = s.model;
+            tasks.save(item);
+        }
         if (spawn) spawn(item.id);
         auto fresh = tasks.load(item.id);
         s.last_run_ms = now_ms;

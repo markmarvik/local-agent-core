@@ -90,6 +90,7 @@ public:
         std::string model;
         std::string api_key;
         int timeout_ms = 600000;
+        long long max_tokens = 0;
     };
 
     LlmClient(Options opts, std::shared_ptr<HttpTransport> transport)

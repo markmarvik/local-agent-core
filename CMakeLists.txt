@@ -21,7 +21,8 @@ add_library(lac_core
   src/cron.cpp
   src/run_cmd.cpp
   src/git_work.cpp
-  src/schedule_store.cpp)
+  src/schedule_store.cpp
+  src/model_select.cpp)
 target_include_directories(lac_core PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(lac_core PUBLIC Threads::Threads)

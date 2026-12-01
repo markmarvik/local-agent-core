@@ -55,6 +55,11 @@ struct WorkItem {
     std::string result;
     bool result_truncated = false;
     std::string error;
+    std::string error_code;
+    long long max_calls = 0;
+    long long max_tokens = 0;
+    long long max_prompt_tokens = 0;
+    bool thinking_off = false;
     std::vector<AgentNode> agents;
     long long created_ms = 0;
     long long updated_ms = 0;

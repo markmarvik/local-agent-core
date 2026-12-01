@@ -579,6 +579,11 @@ Json TaskStore::item_to_json(const WorkItem& item) const {
     j.set("result", item.result);
     j.set("result_truncated", item.result_truncated);
     j.set("error", item.error);
+    j.set("error_code", item.error_code);
+    j.set("max_calls", item.max_calls);
+    j.set("max_tokens", item.max_tokens);
+    j.set("max_prompt_tokens", item.max_prompt_tokens);
+    j.set("thinking_off", item.thinking_off);
     Json agents = Json::array();
     for (const auto& a : item.agents) {
         Json aj = Json::object();
@@ -643,6 +648,11 @@ WorkItem TaskStore::item_from_json(const Json& j) const {
     item.result = j.at("result").as_string();
     item.result_truncated = j.at("result_truncated").as_bool();
     item.error = j.at("error").as_string();
+    item.error_code = j.at("error_code").as_string();
+    item.max_calls = j.at("max_calls").as_int(0);
+    item.max_tokens = j.at("max_tokens").as_int(0);
+    item.max_prompt_tokens = j.at("max_prompt_tokens").as_int(0);
+    item.thinking_off = j.at("thinking_off").as_bool(false);
     const Json& agents = j.at("agents");
     if (agents.is_array()) {
         for (std::size_t i = 0; i < agents.size(); ++i) {
@@ -766,7 +776,18 @@ Json TaskStore::public_json(const WorkItem& item) const {
         j.set("error", nullptr);
     else
         j.set("error", item.error);
-    if (!item.model.empty()) j.set("model", item.model);
+    if (item.error_code.empty())
+        j.set("code", nullptr);
+    else
+        j.set("code", item.error_code);
+    if (item.model.empty())
+        j.set("model", nullptr);
+    else
+        j.set("model", item.model);
+    if (item.max_calls > 0) j.set("max_calls", item.max_calls);
+    if (item.max_tokens > 0) j.set("max_tokens", item.max_tokens);
+    if (item.max_prompt_tokens > 0) j.set("max_prompt_tokens", item.max_prompt_tokens);
+    if (item.thinking_off) j.set("thinking", false);
     if (item.paused) j.set("paused", true);
     j.set("supervise", item.supervise);
     if (!item.approval_id.empty()) j.set("approval_id", item.approval_id);

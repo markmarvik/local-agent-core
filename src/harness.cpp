@@ -7,6 +7,7 @@
 #include "agent.hpp"
 #include "api_limits.hpp"
 #include "model_check.hpp"
+#include "model_select.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -317,18 +318,37 @@ void wait_unpaused(TaskStore& store, WorkItem& item, volatile std::sig_atomic_t&
     }
 }
 
-void fail_item(TaskStore& store, WorkItem& item, const std::string& err) {
+void fail_item(TaskStore& store, WorkItem& item, const std::string& err, const std::string& code = "") {
     item.state = "failed";
     item.error = err;
+    if (!code.empty()) item.error_code = code;
     item.ended_ms = TaskStore::now_ms();
     item.updated_ms = item.ended_ms;
     store.save(item);
     Json e = Json::object();
     e.set("error", err);
+    if (!code.empty()) e.set("code", code);
     store.append_event(item.id, "error", e);
     Json ts = Json::object();
     ts.set("state", "failed");
+    if (!code.empty()) ts.set("code", code);
     store.append_event(item.id, "task.state", ts);
+}
+
+bool budget_hit(const WorkItem& item, std::string& why) {
+    long long calls_cap = effective_max_calls(item.max_calls);
+    long long tok_cap = effective_max_prompt_tokens(item.max_prompt_tokens);
+    long long calls = item.usage_totals.calls;
+    long long prompt = item.usage_totals.prompt_tokens.value_or(0);
+    if (calls_cap > 0 && calls >= calls_cap) {
+        why = "call budget exceeded";
+        return true;
+    }
+    if (tok_cap > 0 && prompt >= tok_cap) {
+        why = "prompt token budget exceeded";
+        return true;
+    }
+    return false;
 }
 
 void checkpoint(TaskStore& store, WorkItem& item, HarnessState& st, const std::string& summary) {
@@ -375,12 +395,29 @@ void mark_agent(WorkItem& item, const std::string& id, const std::string& status
     }
 }
 
-void record_turn_usage(TaskStore& store, WorkItem& item, LlmUsage u, const std::string& subagent_id) {
+bool record_turn_usage(TaskStore& store, WorkItem& item, LlmUsage u, const std::string& subagent_id) {
     u.subagent_id = subagent_id;
     if (u.model.empty()) u.model = item.model;
     store.record_llm_usage(item, std::move(u));
     auto fresh = store.load(item.id);
     if (fresh) item = *fresh;
+    std::string why;
+    if (item.state != "failed" && item.state != "canceled" && budget_hit(item, why)) {
+        fail_item(store, item, why, "budget_exceeded");
+        return false;
+    }
+    return item.state != "failed";
+}
+
+void emit_pi_progress(TaskStore& store, const WorkItem& item, const std::string& step_id) {
+    Json ev = Json::object();
+    ev.set("id", step_id);
+    ev.set("calls", item.usage_totals.calls);
+    if (item.usage_totals.prompt_tokens)
+        ev.set("prompt_tokens", *item.usage_totals.prompt_tokens);
+    else
+        ev.set("prompt_tokens", nullptr);
+    store.append_event(item.id, "pi.progress", ev);
 }
 
 }  // namespace
@@ -581,7 +618,8 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
     try {
         resolved = resolve_model_info(*opts.transport, opts.llm);
         opts.llm.model = resolved.id;
-        item.model = resolved.id;
+        if (item.max_tokens > 0) opts.llm.max_tokens = item.max_tokens;
+        if (item.model.empty()) item.model = resolved.id;
         item.updated_ms = TaskStore::now_ms();
         store.save(item);
     } catch (const LlmError& e) {
@@ -615,6 +653,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
             fold("Head of Staff", item.prompt);
             TurnResult plan_turn = hos.run_turn(std::string(kPlanAsk) + item.prompt);
             record_turn_usage(store, item, plan_turn.usage, "hos");
+            if (canceled(store, item, g_worker_stop)) return halt(&hst);
             item.tokens_in += plan_turn.tokens_in;
             item.tokens_out += plan_turn.tokens_out;
             hst = parse_plan(plan_turn.reply, item.prompt);
@@ -702,11 +741,15 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     WorkItem probe = item;
                     return canceled(store, probe, g_worker_stop);
                 };
+                po.model = item.model;
+                if (item.thinking_off) po.thinking = "off";
                 std::set<std::string> recorded_calls;
                 po.on_usage = [&](const LlmUsage& u) {
                     if (!u.call_id.empty() && !recorded_calls.insert(u.call_id).second) return;
                     record_turn_usage(store, item, u, step.id);
+                    emit_pi_progress(store, item, step.id);
                 };
+                po.on_tick = [&]() { emit_pi_progress(store, item, step.id); };
                 po.on_started = [&store, &item](long long pgid) {
                     item.pi_pgid = pgid;
                     item.pi_start = process_start_time(pgid);
@@ -760,6 +803,10 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 Agent sub(llm, role_name(step.role), scfg);
                 TurnResult tr = sub.run_turn(step_prompt);
                 record_turn_usage(store, item, tr.usage, step.id);
+                if (canceled(store, item, g_worker_stop)) {
+                    mark_agent(item, step.id, "idle");
+                    return halt(&hst);
+                }
                 item.tokens_in += tr.tokens_in;
                 item.tokens_out += tr.tokens_out;
                 step_result = tr.reply;
@@ -796,6 +843,10 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     Agent sup(llm, "Supervisor", sc);
                     TurnResult st = sup.run_turn(ask);
                     record_turn_usage(store, item, st.usage, "supervisor");
+                    if (canceled(store, item, g_worker_stop)) {
+                        mark_agent(item, "supervisor", "idle");
+                        return halt(&hst);
+                    }
                     sd = parse_supervisor_decision(st.reply);
                 } catch (const LlmError& e) {
                     if (e.code() == "canceled") {
@@ -908,6 +959,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 usage_sid = "hos";
                 fin = hos.run_turn(ask);
                 record_turn_usage(store, item, fin.usage, "hos");
+                if (canceled(store, item, g_worker_stop)) return halt(&hst);
                 emit_compactions(store, item, hos, "hos");
                 item.tokens_in += fin.tokens_in;
                 item.tokens_out += fin.tokens_out;

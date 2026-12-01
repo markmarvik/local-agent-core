@@ -308,7 +308,8 @@ PiRunResult run_pi(const PiRunOptions& opts) {
 
     std::vector<std::string> args = {
         bin, "--mode", "json", "--print", "--offline", "--provider", "hyperqwen",
-        "--model", "hyperqwen", "--thinking", thinking, "--session-dir", out.session_dir,
+        "--model", opts.model.empty() ? "hyperqwen" : opts.model, "--thinking", thinking,
+        "--session-dir", out.session_dir,
         "--continue", "--", opts.prompt,
     };
 
@@ -369,6 +370,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     bool timed_out = false;
     bool stopped = false;
     auto last_stop_check = start;
+    auto last_tick = start;
     int status = 0;
     bool exited = false;
 
@@ -421,6 +423,10 @@ PiRunResult run_pi(const PiRunOptions& opts) {
             }
         }
         flush_usage();
+        if (opts.on_tick && now - last_tick >= std::chrono::milliseconds(2000)) {
+            last_tick = now;
+            opts.on_tick();
+        }
         pid_t w = ::waitpid(pid, &status, WNOHANG);
         if (w == pid) exited = true;
         else if (timed_out) {
