@@ -163,6 +163,11 @@ do_stop() {
     say "not running"
     return 0
   fi
+  if ! ours "$pid"; then
+    rm -f "$PIDFILE"
+    say "not running (stale pidfile)"
+    return 0
+  fi
   kill -TERM "$pid" 2>/dev/null || true
   for ((i = 0; i < STOP_WAIT * 4; i++)); do
     ours "$pid" || break

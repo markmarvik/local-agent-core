@@ -38,6 +38,7 @@ std::optional<ServeEndpoint> live_serve_endpoint(const std::string& state_dir);
 ServeSubmit submit_via_serve(const ServeEndpoint& ep, const std::string& token, const std::string& body,
                              const std::string& idempotency_key, HttpTransport& transport);
 
+void share_lock_with_children(int fd);
 int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options opts,
                     std::shared_ptr<HttpTransport> transport);
 

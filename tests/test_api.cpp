@@ -2197,6 +2197,62 @@ static void test_direct_answer_skips_pi() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_pi_env_allowlist_and_lock_inheritance() {
+    std::string dir = tmpdir();
+    std::string stub = dir + "/pi-stub";
+    {
+        std::ofstream out(stub);
+        out << "#!/bin/sh\nenv > \"$PWD/env.txt\"\n(sleep 2 </dev/null >/dev/null 2>&1 &)\necho ok\nexit 0\n";
+    }
+    ::chmod(stub.c_str(), 0700);
+    setenv("SOME_SECRET_TOKEN", "hunter2-0123456789", 1);
+    setenv("AWS_SECRET_ACCESS_KEY", "aws-0123456789", 1);
+    setenv("LC_ALL", "C.UTF-8", 1);
+    setenv("XDG_CONFIG_HOME", (dir + "/xdg").c_str(), 1);
+    setenv("PI_CODING_AGENT_DIR", (dir + "/pi").c_str(), 1);
+    TaskStore store(dir);
+    auto item = store.create("lock", "p", "", false);
+    pid_t worker = ::fork();
+    if (worker == 0) {
+        TaskStore s(dir);
+        int fd = s.acquire_worker_lock(item.id);
+        if (fd < 0) ::_exit(3);
+        share_lock_with_children(fd);
+        PiRunOptions po;
+        po.cwd = dir;
+        po.prompt = "hi";
+        po.bin = stub;
+        po.session_dir = dir + "/sess";
+        po.timeout_ms = 20000;
+        PiRunResult r = run_pi(po);
+        ::_exit(r.ok ? 0 : 4);
+    }
+    int wst = 0;
+    ::waitpid(worker, &wst, 0);
+    CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+    CHECK(store.worker_running(item.id));
+    for (int i = 0; i < 60 && store.worker_running(item.id); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!store.worker_running(item.id));
+    std::ifstream in(dir + "/env.txt");
+    std::string env((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(env.find("HOME=") != std::string::npos);
+    CHECK(env.find("PATH=") != std::string::npos);
+    CHECK(env.find("TERM=dumb") != std::string::npos);
+    CHECK(env.find("LC_ALL=C.UTF-8") != std::string::npos);
+    CHECK(env.find("XDG_CONFIG_HOME=") != std::string::npos);
+    CHECK(env.find("PI_CODING_AGENT_DIR=") != std::string::npos);
+    CHECK(env.find("SOME_SECRET_TOKEN") == std::string::npos);
+    CHECK(env.find("AWS_SECRET_ACCESS_KEY") == std::string::npos);
+    CHECK(env.find("LAC_") == std::string::npos);
+    unsetenv("SOME_SECRET_TOKEN");
+    unsetenv("AWS_SECRET_ACCESS_KEY");
+    unsetenv("LC_ALL");
+    unsetenv("XDG_CONFIG_HOME");
+    unsetenv("PI_CODING_AGENT_DIR");
+    std::filesystem::remove_all(dir);
+}
+
 static void test_event_seq_multiprocess() {
     std::string dir = tmpdir();
     std::string id;
@@ -2706,6 +2762,7 @@ int main() {
     test_supervisor_redirect_pause_stop();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
+    test_pi_env_allowlist_and_lock_inheritance();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";

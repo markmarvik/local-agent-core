@@ -319,8 +319,15 @@ fails the task. Pi errors are reported as fixed codes (`pi model error`,
 `pi request failed`, `pi timed out`, `pi exited with code N`, ...), never
 the raw upstream message.
 
-Pi runs with the worker's environment minus every `LAC_*` variable (so it
-never sees `LAC_LLM_API_KEY`, `LAC_LLM_API_KEY_FILE` or `LAC_TOKEN_FILE`).
+Pi runs with an allowlisted environment: `HOME`, `USER`, `LOGNAME`,
+`SHELL`, `LANG`, `LANGUAGE`, `LC_*`, `TMPDIR`, `TZ`, `XDG_*` and `PI_*`
+(Pi reads its own config from `$HOME/.pi/agent`), plus a fixed `PATH`,
+`TERM=dumb`, `NO_COLOR=1` and `NODE_DISABLE_COLORS=1`. Nothing else is
+passed, so Pi never sees `LAC_LLM_API_KEY`, `LAC_LLM_API_KEY_FILE`,
+`LAC_TOKEN_FILE` or any other secret in the worker's environment.
+The worker's `worker.lock` descriptor is inherited by Pi, so the lock stays
+held while a Pi process outlives its worker and `serve` does not respawn
+the task until that Pi exits.
 The Pi binary must be an absolute path (`LAC_PI_BIN`) or a bare name found
 on an absolute `PATH` entry; anything else fails the step.
 
@@ -455,7 +462,9 @@ semaphore (`flock` on slot files in `LAC_LLM_SLOT_DIR`, default
 sent, so queued calls wait locally instead of timing out on the server.
 `LAC_MAX_CONCURRENT_LLM` sets the slot count (default `1`, `0` disables
 the limit). A Pi coding step holds one slot for its whole run, because Pi
-makes its own model calls. Waiting for a slot stops when the task is
+makes its own model calls. With `LAC_MAX_CONCURRENT_LLM=1` (the default),
+every other task's model calls and Pi steps wait until that Pi step
+finishes, which can take many minutes. Waiting for a slot stops when the task is
 canceled or the worker gets SIGTERM. The slot directory must be a real
 directory owned by the current user with mode 0700, and slot files are
 opened without following symlinks; otherwise the call fails. The
