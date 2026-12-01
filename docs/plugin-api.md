@@ -325,9 +325,16 @@ Pi runs with an allowlisted environment: `HOME`, `USER`, `LOGNAME`,
 `TERM=dumb`, `NO_COLOR=1` and `NODE_DISABLE_COLORS=1`. Nothing else is
 passed, so Pi never sees `LAC_LLM_API_KEY`, `LAC_LLM_API_KEY_FILE`,
 `LAC_TOKEN_FILE` or any other secret in the worker's environment.
-The worker's `worker.lock` descriptor is inherited by Pi, so the lock stays
-held while a Pi process outlives its worker and `serve` does not respawn
-the task until that Pi exits.
+`worker.lock` stays private to the worker (opened `O_CLOEXEC`, never
+inherited by Pi). The worker records its own start time and, while a Pi
+step runs, Pi's process group id and start time (field 22 of
+`/proc/<pid>/stat`). Cancel signals the worker only if the lock is held and
+the pid still has the recorded start time. Otherwise, it signals Pi's
+process group only if the group leader still has the recorded start time.
+Before a respawn, `serve` skips a task whose lock is held and stops a
+verified orphan Pi group. A reused pid, or a leftover child such as a dev
+server whose Pi leader has exited, is never signalled and never blocks the
+respawn.
 The Pi binary must be an absolute path (`LAC_PI_BIN`) or a bare name found
 on an absolute `PATH` entry; anything else fails the step.
 

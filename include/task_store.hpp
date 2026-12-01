@@ -16,6 +16,10 @@
 
 namespace la {
 
+long long process_start_time(long long pid);
+bool process_matches(long long pid, long long start);
+
+
 struct AgentNode {
     std::string id;
     std::string name;
@@ -59,6 +63,9 @@ struct WorkItem {
     long long tokens_in = 0;
     long long tokens_out = 0;
     long long pid = 0;
+    long long pid_start = 0;
+    long long pi_pgid = 0;
+    long long pi_start = 0;
     std::optional<Checkpoint> checkpoint;
     std::string approval_id;
     std::string approval_decision;
@@ -125,6 +132,7 @@ public:
     void write_transcript(const std::string& id, const Json& transcript);
     bool request_cancel(const std::string& id);
     int acquire_worker_lock(const std::string& id) const;
+    bool signal_pi_group(const WorkItem& item) const;
     bool worker_running(const std::string& id) const;
     bool set_paused(const std::string& id, bool paused);
     bool apply_approval(const std::string& id, const std::string& approval_id, bool approve, std::string& err_code);

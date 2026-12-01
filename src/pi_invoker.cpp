@@ -351,6 +351,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     ::close(fds[1]);
     ::fcntl(fds[0], F_SETFL, O_NONBLOCK);
     ::setpgid(pid, pid);
+    if (opts.on_started) opts.on_started(pid);
 
     std::string buf;
     std::string line_acc;

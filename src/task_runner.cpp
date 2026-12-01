@@ -122,9 +122,10 @@ namespace {
 void on_term(int) { g_worker_stop = 1; }
 }  // namespace
 
-void share_lock_with_children(int fd) {
-    int fl = ::fcntl(fd, F_GETFD);
-    if (fl >= 0) ::fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
+bool prepare_respawn(TaskStore& store, const WorkItem& item) {
+    if (store.worker_running(item.id)) return false;
+    store.signal_pi_group(item);
+    return true;
 }
 
 int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options opts,
@@ -141,7 +142,6 @@ int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options 
         std::cerr << "[worker] another worker holds this task\n";
         return 0;
     }
-    share_lock_with_children(lock_fd);
     HarnessOptions ho;
     ho.llm = std::move(opts);
     ho.transport = std::move(transport);

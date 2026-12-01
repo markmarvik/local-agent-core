@@ -2197,7 +2197,7 @@ static void test_direct_answer_skips_pi() {
     std::filesystem::remove_all(dir);
 }
 
-static void test_pi_env_allowlist_and_lock_inheritance() {
+static void test_pi_env_allowlist_and_private_lock() {
     std::string dir = tmpdir();
     std::string stub = dir + "/pi-stub";
     {
@@ -2217,7 +2217,6 @@ static void test_pi_env_allowlist_and_lock_inheritance() {
         TaskStore s(dir);
         int fd = s.acquire_worker_lock(item.id);
         if (fd < 0) ::_exit(3);
-        share_lock_with_children(fd);
         PiRunOptions po;
         po.cwd = dir;
         po.prompt = "hi";
@@ -2230,9 +2229,6 @@ static void test_pi_env_allowlist_and_lock_inheritance() {
     int wst = 0;
     ::waitpid(worker, &wst, 0);
     CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
-    CHECK(store.worker_running(item.id));
-    for (int i = 0; i < 60 && store.worker_running(item.id); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     CHECK(!store.worker_running(item.id));
     std::ifstream in(dir + "/env.txt");
     std::string env((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -2250,6 +2246,131 @@ static void test_pi_env_allowlist_and_lock_inheritance() {
     unsetenv("LC_ALL");
     unsetenv("XDG_CONFIG_HOME");
     unsetenv("PI_CODING_AGENT_DIR");
+    std::filesystem::remove_all(dir);
+}
+
+static void test_pid_and_pi_group_verification() {
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto spawn_sleeper = [](bool own_group) {
+        pid_t c = ::fork();
+        if (c == 0) {
+            if (own_group) ::setpgid(0, 0);
+            ::execl("/bin/sleep", "sleep", "5", static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        if (own_group) ::setpgid(c, c);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        return c;
+    };
+    auto alive = [](pid_t c) {
+        int st = 0;
+        return ::waitpid(c, &st, WNOHANG) == 0;
+    };
+    auto reap = [](pid_t c) {
+        ::kill(c, SIGKILL);
+        int st = 0;
+        ::waitpid(c, &st, 0);
+    };
+    CHECK(process_start_time(::getpid()) > 0);
+    CHECK_EQ(process_start_time(999999999), -1LL);
+
+    auto a = store.create("reused", "p", "", false);
+    pid_t w = spawn_sleeper(false);
+    {
+        WorkItem it = *store.load(a.id);
+        it.state = "running";
+        it.pid = w;
+        it.pid_start = process_start_time(w) + 7;
+        store.save(it);
+    }
+    int lock = store.acquire_worker_lock(a.id);
+    CHECK(lock >= 0);
+    CHECK(store.request_cancel(a.id));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(alive(w));
+    auto b = store.create("real", "p", "", false);
+    {
+        WorkItem it = *store.load(b.id);
+        it.state = "running";
+        it.pid = w;
+        it.pid_start = process_start_time(w);
+        store.save(it);
+    }
+    int lock_b = store.acquire_worker_lock(b.id);
+    CHECK(store.request_cancel(b.id));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!alive(w));
+    ::close(lock);
+    ::close(lock_b);
+    reap(w);
+
+    auto c = store.create("pi-reused", "p", "", false);
+    pid_t g = spawn_sleeper(true);
+    {
+        WorkItem it = *store.load(c.id);
+        it.state = "running";
+        it.pi_pgid = g;
+        it.pi_start = process_start_time(g) + 7;
+        store.save(it);
+    }
+    CHECK(store.request_cancel(c.id));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(alive(g));
+    auto d = store.create("pi-orphan", "p", "", false);
+    {
+        WorkItem it = *store.load(d.id);
+        it.state = "running";
+        it.pi_pgid = g;
+        it.pi_start = process_start_time(g);
+        store.save(it);
+    }
+    CHECK(prepare_respawn(store, *store.load(d.id)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!alive(g));
+    reap(g);
+
+    int go[2];
+    int cpid_pipe[2];
+    CHECK(::pipe(go) == 0 && ::pipe(cpid_pipe) == 0);
+    pid_t leader = ::fork();
+    if (leader == 0) {
+        ::setpgid(0, 0);
+        pid_t child = ::fork();
+        if (child == 0) {
+            ::execl("/bin/sleep", "sleep", "5", static_cast<char*>(nullptr));
+            ::_exit(127);
+        }
+        long long cp = child;
+        if (::write(cpid_pipe[1], &cp, sizeof(cp)) != sizeof(cp)) ::_exit(2);
+        char x;
+        if (::read(go[0], &x, 1) != 1) ::_exit(3);
+        ::_exit(0);
+    }
+    ::setpgid(leader, leader);
+    long long child = 0;
+    CHECK(::read(cpid_pipe[0], &child, sizeof(child)) == sizeof(child));
+    long long leader_start = process_start_time(leader);
+    CHECK(leader_start > 0);
+    CHECK(::write(go[1], "x", 1) == 1);
+    int lst = 0;
+    ::waitpid(leader, &lst, 0);
+    auto e = store.create("leftover", "p", "", false);
+    {
+        WorkItem it = *store.load(e.id);
+        it.state = "running";
+        it.pi_pgid = leader;
+        it.pi_start = leader_start;
+        store.save(it);
+    }
+    CHECK(prepare_respawn(store, *store.load(e.id)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_EQ(::kill(static_cast<pid_t>(child), 0), 0);
+    int held = store.acquire_worker_lock(e.id);
+    CHECK(!prepare_respawn(store, *store.load(e.id)));
+    ::close(held);
+    ::kill(static_cast<pid_t>(child), SIGKILL);
+    for (int fd : {go[0], go[1], cpid_pipe[0], cpid_pipe[1]}) ::close(fd);
     std::filesystem::remove_all(dir);
 }
 
@@ -2762,7 +2883,8 @@ int main() {
     test_supervisor_redirect_pause_stop();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
-    test_pi_env_allowlist_and_lock_inheritance();
+    test_pi_env_allowlist_and_private_lock();
+    test_pid_and_pi_group_verification();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";
