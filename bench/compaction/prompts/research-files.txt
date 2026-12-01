@@ -1,0 +1,1 @@
+Read every file in the docs/ directory of the current working directory (notes-01.md through notes-08.md). For each file, report its name, its first heading line, and how many "## Section" headings it has. Do not create or modify any files.

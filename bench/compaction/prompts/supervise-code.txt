@@ -1,0 +1,5 @@
+Work in the current working directory and plan exactly three code steps, in this order:
+1. Create textstats.py with a function word_count(text) that returns the number of whitespace-separated words.
+2. Extend textstats.py with line_count(text) and a main() that reads docs/notes-01.md and prints both counts.
+3. Create test_textstats.py with unittest tests for both functions, run python3 -m unittest test_textstats -v, and fix failures.
+Report the final test output summary.
