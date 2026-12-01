@@ -81,7 +81,10 @@ from `/v1/models` when reported, else `163840` (`LAC_CONTEXT_LEN` sets
 or caps it). Compaction runs at about 70% of that window, minus
 room for the reply (`LAC_COMPACT_AT` overrides the threshold). Coding
 steps are delegated to the same Pi invocation the companion job queue
-uses (`LAC_PI_BIN`, `LAC_PI_THINKING`, `LAC_PI_TIMEOUT`). If
+uses (`LAC_PI_BIN`, `LAC_PI_THINKING`, `LAC_PI_TIMEOUT`). Code steps share
+one Pi session until it grows past `LAC_PI_SESSION_BUDGET` tokens
+(default 32768); the next code step then starts a fresh session with a
+short handoff. If
 HyperQwen is down, submit still returns an id and the worker fails fast
 with a JSON `error` on status/result (non-zero exit on the worker only).
 This process does not start or configure HyperQwen. When the server

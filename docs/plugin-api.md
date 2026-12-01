@@ -358,6 +358,19 @@ Mapping from Pi's `message.usage`:
 - `model` = `responseModel`, else `model`; `call_id` = `pi-<responseId>`
   when present
 
+Code steps share one Pi session (`--continue`) so later steps see earlier
+work. After each Pi step the worker keeps the size of that session, taken
+as `prompt_tokens + completion_tokens` of the step's last Pi call. When the
+next code step starts and that size is over `LAC_PI_SESSION_BUDGET`, the
+step runs in a fresh session directory instead, and its prompt starts with a
+short handoff: the task prompt, the plan with each step marked done,
+current or pending, the files changed in the cwd by earlier code steps, and
+the last code step's result, each clipped. The worker emits one
+`compaction` event with `agent` `Pi`, `subagent_id` set to the step id,
+`before_tokens` the old session size, `after_tokens` the estimated size of
+the new prompt, `compactions` the task's rotation count and `reason`
+`pi session budget`. Pi `llm.usage` events are recorded as before.
+
 Pi does not record time to first token, so `ttft_ms`, `prompt_tok_s` and
 `gen_tok_s` are always `null` for Pi calls. A Pi call that ended with
 `stopReason` `error` or `aborted` has `error_code` `pi_error` or
@@ -507,6 +520,7 @@ Environment (never print secret values):
 - `LAC_MODEL_ALLOWLIST` — extra comma-separated accepted ids
 - `LAC_CONTEXT_LEN` — context window when the server reports none, cap otherwise
 - `LAC_COMPACT_AT` — override compaction threshold (tokens)
+- `LAC_PI_SESSION_BUDGET` — Pi session size in tokens before the next code step starts a fresh session (default 32768, `0` keeps one session)
 
 ## CLI (same store)
 

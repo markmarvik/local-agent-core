@@ -8,6 +8,7 @@
 #include "model_check.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -71,6 +72,10 @@ struct HarnessState {
     std::vector<Step> plan;
     int next = 0;
     std::string pi_session;
+    long long pi_session_tokens = 0;
+    int pi_rotations = 0;
+    std::vector<std::string> files_changed;
+    std::string last_code_result;
     std::string notes;
     bool planned = false;
     bool synthesized = false;
@@ -225,6 +230,12 @@ Json state_to_json(const HarnessState& st) {
     j.set("plan", std::move(arr));
     j.set("next", st.next);
     j.set("pi_session", st.pi_session);
+    j.set("pi_session_tokens", st.pi_session_tokens);
+    j.set("pi_rotations", static_cast<long long>(st.pi_rotations));
+    Json files = Json::array();
+    for (const auto& f : st.files_changed) files.push_back(f);
+    j.set("files_changed", std::move(files));
+    j.set("last_code_result", st.last_code_result);
     j.set("notes", st.notes);
     j.set("planned", st.planned);
     j.set("synthesized", st.synthesized);
@@ -239,6 +250,15 @@ HarnessState state_from_json(const Json& j) {
     HarnessState st;
     st.next = static_cast<int>(j.at("next").as_int());
     st.pi_session = j.at("pi_session").as_string();
+    st.pi_session_tokens = j.at("pi_session_tokens").as_int();
+    st.pi_rotations = static_cast<int>(j.at("pi_rotations").as_int());
+    const Json& files = j.at("files_changed");
+    if (files.is_array()) {
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            if (files.at(i).is_string()) st.files_changed.push_back(files.at(i).as_string());
+        }
+    }
+    st.last_code_result = j.at("last_code_result").as_string();
     st.notes = j.at("notes").as_string();
     st.planned = j.at("planned").as_bool(false);
     st.synthesized = j.at("synthesized").as_bool(false);
@@ -432,6 +452,72 @@ std::string clip_middle(const std::string& s, std::size_t max) {
     std::size_t head = max / 3;
     std::size_t tail = max - head;
     return s.substr(0, head) + "\n[...clipped...]\n" + s.substr(s.size() - tail);
+}
+
+}
+
+namespace {
+
+constexpr std::size_t kHandoffTaskMax = 1500;
+constexpr std::size_t kHandoffStepMax = 200;
+constexpr std::size_t kHandoffResultMax = 1500;
+constexpr std::size_t kFilesChangedMax = 40;
+
+void note_changed_files(HarnessState& st, const std::string& cwd, std::filesystem::file_time_type since) {
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(cwd, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::recursive_directory_iterator end;
+    std::size_t seen = 0;
+    for (; !ec && it != end; it.increment(ec)) {
+        if (++seen > 20000) break;
+        const auto name = it->path().filename().string();
+        if (it->is_directory(ec)) {
+            if (!name.empty() && (name[0] == '.' || name == "node_modules" || name == "build" ||
+                                  name == "target" || name == "__pycache__"))
+                it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        auto t = it->last_write_time(ec);
+        if (ec || t < since) continue;
+        std::string rel = std::filesystem::relative(it->path(), cwd, ec).string();
+        if (ec || rel.empty()) continue;
+        if (std::find(st.files_changed.begin(), st.files_changed.end(), rel) != st.files_changed.end()) continue;
+        if (st.files_changed.size() >= kFilesChangedMax) break;
+        st.files_changed.push_back(rel);
+    }
+}
+
+std::string pi_handoff(const HarnessState& st, const std::string& task_prompt, const std::string& step_id) {
+    std::string out =
+        "Handoff: earlier steps of this task ran in a Pi session that was closed to keep the context "
+        "small. Inspect the files in the working directory instead of assuming their contents.\n\nTASK:\n" +
+        clip_middle(task_prompt, kHandoffTaskMax) + "\n\nPLAN:\n";
+    for (std::size_t i = 0; i < st.plan.size(); ++i) {
+        const Step& s = st.plan[i];
+        const char* mark = static_cast<int>(i) < st.next ? "done" : (s.id == step_id ? "current" : "pending");
+        out += "- " + s.id + " (" + s.role + ", " + mark + "): " + clip_middle(s.prompt, kHandoffStepMax) + "\n";
+    }
+    out += "\nFILES CHANGED SO FAR:\n";
+    if (st.files_changed.empty()) out += "(none recorded)\n";
+    for (const auto& f : st.files_changed) out += "- " + f + "\n";
+    out += "\nLAST CODE STEP RESULT:\n" +
+           (st.last_code_result.empty() ? std::string("(none)") : clip_middle(st.last_code_result, kHandoffResultMax)) +
+           "\n\nCURRENT STEP:\n";
+    return out;
+}
+
+std::string fresh_pi_session_dir(const std::string& task_id, const std::string& step_id, const std::string& current) {
+    for (int n = 1; n < 1000; ++n) {
+        std::string sid = step_id;
+        if (n > 1) {
+            std::string suffix = "-r" + std::to_string(n);
+            sid = step_id.substr(0, 32 - suffix.size()) + suffix;
+        }
+        std::string dir = default_pi_session_dir(task_id, sid);
+        if (dir != current && !pi_session_has_history(dir)) return dir;
+    }
+    return default_pi_session_dir(task_id, step_id);
 }
 
 }
@@ -692,11 +778,31 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 store.append_event(id, "pi.started", start);
                 PiRunOptions po;
                 po.cwd = cwd;
-                po.prompt = step_prompt + kCodeStepRules;
+                long long budget = pi_session_budget_tokens();
+                if (!hst.pi_session.empty() && budget > 0 && hst.pi_session_tokens > budget) {
+                    std::string next_dir = fresh_pi_session_dir(id, step.id, hst.pi_session);
+                    long long before = hst.pi_session_tokens;
+                    hst.pi_session = next_dir;
+                    hst.pi_session_tokens = 0;
+                    hst.pi_rotations++;
+                    Json ev = Json::object();
+                    ev.set("agent", "Pi");
+                    ev.set("subagent_id", step.id);
+                    ev.set("before_tokens", before);
+                    ev.set("after_tokens",
+                           Agent::estimate_tokens(pi_handoff(hst, item.prompt, step.id) + step_prompt));
+                    ev.set("compactions", static_cast<long long>(hst.pi_rotations));
+                    ev.set("reason", "pi session budget");
+                    store.append_event(id, "compaction", ev);
+                }
                 po.session_dir = hst.pi_session.empty()
                                      ? default_pi_session_dir(id, step.id)
                                      : hst.pi_session;
                 hst.pi_session = po.session_dir;
+                bool handoff = hst.pi_rotations > 0 && !pi_session_has_history(po.session_dir);
+                po.prompt = (handoff ? pi_handoff(hst, item.prompt, step.id) : std::string()) + step_prompt +
+                            kCodeStepRules;
+                auto step_started = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(2);
                 po.should_stop = [&store, &item]() {
                     WorkItem probe = item;
                     return canceled(store, probe, g_worker_stop);
@@ -720,9 +826,15 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 item.pi_pgid = 0;
                 item.pi_start = 0;
                 store.save(item);
-                for (auto& u : pr.usages) record_turn_usage(store, item, u, step.id);
+                for (auto& u : pr.usages) {
+                    if (u.prompt_tokens)
+                        hst.pi_session_tokens = *u.prompt_tokens + (u.completion_tokens ? *u.completion_tokens : 0);
+                    record_turn_usage(store, item, u, step.id);
+                }
+                note_changed_files(hst, cwd, step_started);
                 bool halted = pr.stopped || canceled(store, item, g_worker_stop);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);
+                hst.last_code_result = clip_middle(step_result, kHandoffResultMax);
                 step_ok = pr.ok;
                 step_err = pr.error;
                 Json done = Json::object();
