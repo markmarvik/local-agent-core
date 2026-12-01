@@ -21,6 +21,8 @@ std::string usage_text() {
         "                     (default http://127.0.0.1:18090, override with --port or LAC_API_PORT)\n"
         "  task submit        queue a task and return an id immediately\n"
         "                     --prompt-file PATH | --prompt TEXT | stdin\n"
+        "  panel submit       run a panel of 3-6 agents on one topic, then synthesize\n"
+        "                     --topic-file PATH [--n 3..6] [--personas-file PATH]\n"
         "  task status <id>   compact JSON status\n"
         "  task result <id>   compact JSON result\n"
         "  task list          compact JSON list\n"
@@ -92,6 +94,18 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
             }
         } else if (a == "--index") cli.index_path = next("--index");
         else if (a == "--prompt-file") cli.prompt_file = next("--prompt-file");
+        else if (a == "--topic-file") cli.prompt_file = next("--topic-file");
+        else if (a == "--personas-file") cli.personas_file = next("--personas-file");
+        else if (a == "--n") {
+            try {
+                std::size_t used = 0;
+                std::string v = next("--n");
+                cli.panel_size = std::stoi(v, &used);
+                if (used != v.size()) return fail("invalid --n");
+            } catch (...) {
+                return fail("invalid --n");
+            }
+        }
         else if (a == "--prompt") cli.prompt = next("--prompt");
         else if (a == "--title") cli.title = next("--title");
         else if (a == "--cwd") cli.cwd = next("--cwd");
@@ -106,7 +120,11 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
             cli.web = true;
         } else if (a == "task" && cli.mode == Cli::Mode::Repl) {
             cli.mode = Cli::Mode::Task;
+        } else if (a == "panel" && cli.mode == Cli::Mode::Repl) {
+            cli.mode = Cli::Mode::Task;
+            cli.kind = "panel";
         } else if (cli.mode == Cli::Mode::Task && cli.task == Cli::TaskCmd::None) {
+            if (cli.kind == "panel" && a != "submit") return fail("unknown panel command: " + a);
             if (a == "submit") cli.task = Cli::TaskCmd::Submit;
             else if (a == "status") cli.task = Cli::TaskCmd::Status;
             else if (a == "result") cli.task = Cli::TaskCmd::Result;

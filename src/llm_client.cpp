@@ -304,12 +304,12 @@ LlmSlot::LlmSlot(const std::string& base_url, std::function<bool()> should_stop)
         h *= 1099511628211ULL;
     }
     std::string prefix = dir + "/llm-" + std::to_string(h % 1000000007ULL) + "-";
-    for (int round = 0;; ++round) {
+    for (;;) {
         if (g_slot_stop && g_slot_stop()) {
             canceled_ = true;
             return;
         }
-        if (should_stop && round % 10 == 0 && should_stop()) {
+        if (should_stop && should_stop()) {
             canceled_ = true;
             return;
         }
@@ -341,7 +341,7 @@ std::string LlmClient::chat(const std::vector<LlmMessage>& messages) {
 }
 
 LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) {
-    LlmSlot slot(opts_.base_url);
+    LlmSlot slot(opts_.base_url, opts_.should_stop);
     if (slot.canceled()) throw LlmError("canceled", "canceled", LlmUsage{});
     LlmChatResult out;
     out.usage.call_id = make_call_id();

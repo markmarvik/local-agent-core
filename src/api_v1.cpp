@@ -104,6 +104,10 @@ HttpResponse create_task(const HttpRequest& req, ApiContext& ctx) {
     std::string prompt;
     if (body.at("prompt").is_string()) prompt = body.at("prompt").as_string();
     else if (body.at("brief").is_string()) prompt = body.at("brief").as_string();
+    else if (body.at("topic").is_string()) prompt = body.at("topic").as_string();
+    PanelSpec panel;
+    std::string panel_err;
+    if (!parse_panel_spec(body, panel, panel_err)) return api_error(422, "invalid_request", panel_err);
     if (prompt.empty())
         return api_error(422, "invalid_request", "missing or empty prompt");
     if (static_cast<int>(title.size()) > kTitleMax)
@@ -157,8 +161,13 @@ HttpResponse create_task(const HttpRequest& req, ApiContext& ctx) {
     }
 
     WorkItem item = ctx.store->create(title, prompt, parent_id, require_approval, cwd, project);
-    if (supervise) {
-        item.supervise = true;
+    if (supervise) item.supervise = true;
+    if (panel.panel) {
+        item.kind = "panel";
+        item.panel_size = panel.size;
+        item.personas = panel.personas;
+    }
+    if (item.supervise || panel.panel) {
         ctx.store->save(item);
     }
     if (!key.empty()) ctx.store->remember_idempotency(key, req.body, item.id);
