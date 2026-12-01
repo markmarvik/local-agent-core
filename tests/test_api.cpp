@@ -17,6 +17,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <map>
+#include <set>
 #include <optional>
 #include <vector>
 
@@ -1807,11 +1808,69 @@ static void test_stable_prefix() {
     CHECK(hist.size() <= 14);
 }
 
+static void test_event_seq_multiprocess() {
+    std::string dir = tmpdir();
+    std::string id;
+    {
+        TaskStore store(dir);
+        id = store.create("seq", "p", "", false).id;
+    }
+    const int procs = 4;
+    const int per = 300;
+    std::vector<pid_t> kids;
+    for (int p = 0; p < procs; ++p) {
+        pid_t pid = ::fork();
+        if (pid == 0) {
+            TaskStore store(dir);
+            for (int i = 0; i < per; ++i) {
+                Json d = Json::object();
+                d.set("text", std::string(1500, static_cast<char>('a' + p)));
+                store.append_event(id, "agent.message", d);
+            }
+            ::_exit(0);
+        }
+        kids.push_back(pid);
+    }
+    for (pid_t k : kids) {
+        int st = 0;
+        ::waitpid(k, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    auto collect = [](const std::string& path, std::size_t& lines) {
+        std::set<long long> seqs;
+        std::ifstream in(path);
+        std::string line;
+        lines = 0;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            ++lines;
+            try {
+                seqs.insert(Json::parse(line).at("seq").as_int());
+            } catch (...) {
+            }
+        }
+        return seqs;
+    };
+    std::size_t global_lines = 0;
+    std::size_t task_lines = 0;
+    auto global = collect(dir + "/events.jsonl", global_lines);
+    auto local = collect(dir + "/tasks/" + id + "/events.jsonl", task_lines);
+    const std::size_t total = static_cast<std::size_t>(procs * per + 1);
+    CHECK_EQ(global_lines, total);
+    CHECK_EQ(global.size(), total);
+    CHECK_EQ(task_lines, total);
+    CHECK_EQ(local.size(), total);
+    CHECK_EQ(*global.rbegin(), static_cast<long long>(total));
+    TaskStore store(dir);
+    CHECK_EQ(store.append_event(id, "agent.message", Json::object()).seq, static_cast<long long>(total + 1));
+}
+
 int main() {
     test_model_check();
     test_model_unreachable();
     test_cli_parse();
     test_task_store();
+    test_event_seq_multiprocess();
     test_idempotency();
     test_approval();
     test_auth_and_errors();
