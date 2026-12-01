@@ -1,5 +1,7 @@
 #pragma once
 
+#include <csignal>
+
 #include <memory>
 #include <string>
 
@@ -9,6 +11,9 @@
 #include "task_store.hpp"
 
 namespace la {
+
+extern volatile std::sig_atomic_t g_worker_stop;
+
 
 int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options opts,
                     std::shared_ptr<HttpTransport> transport);

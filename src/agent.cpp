@@ -230,4 +230,17 @@ void Agent::import_state(const Json& j) {
     }
 }
 
+void Agent::compact_if_needed() {
+    std::lock_guard<std::mutex> lock(mu_);
+    long long threshold = compact_threshold(cfg_.context_tokens, cfg_.compact_at, cfg_.reply_reserve);
+    if (estimate_history_tokens_locked() >= threshold)
+        compact_history_locked();
+}
+
+void Agent::compact_now() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (history_.size() > 1)
+        compact_history_locked();
+}
+
 }  // namespace la

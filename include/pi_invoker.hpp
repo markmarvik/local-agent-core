@@ -1,0 +1,39 @@
+#pragma once
+
+#include <functional>
+#include <string>
+
+namespace la {
+
+struct PiRunOptions {
+    std::string cwd;
+    std::string prompt;
+    std::string session_dir;
+    std::string bin;
+    std::string thinking;
+    int timeout_ms = 0;
+};
+
+struct PiRunResult {
+    int exit_code = -1;
+    bool settled = false;
+    bool aborted = false;
+    bool ok = false;
+    std::string text;
+    std::string error;
+    std::string session_dir;
+};
+
+std::string default_pi_bin();
+std::string default_pi_thinking();
+int default_pi_timeout_ms();
+std::string default_pi_session_dir(const std::string& task_id, const std::string& step_id);
+
+PiRunResult run_pi(const PiRunOptions& opts);
+
+using PiRunner = std::function<PiRunResult(const PiRunOptions&)>;
+void set_pi_runner_for_test(PiRunner fn);
+void clear_pi_runner_for_test();
+PiRunner active_pi_runner();
+
+}  // namespace la

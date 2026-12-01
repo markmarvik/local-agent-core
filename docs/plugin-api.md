@@ -316,6 +316,12 @@ non-loopback `--web` listener, `GET /api/state`, `GET /api/events`, and
 `POST /api/chat` require the same bearer token as `/api/v1`. A bad
 `since=` on those event routes is `400`.
 
+The Head of Staff plans the work, checkpoints after each step, and
+delegates coding steps to Pi with the same invocation the companion job
+queue uses (`--mode json --print --offline --provider hyperqwen --model
+hyperqwen --thinking <level> --session-dir <dir> --continue`). Resume
+after a worker or serve restart continues from the last checkpoint.
+
 Environment (never print secret values):
 
 - `LAC_LLM_API_KEY` — bearer token for the LLM server

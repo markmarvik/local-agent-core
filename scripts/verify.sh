@@ -7,7 +7,7 @@ CXX="${CXX:-g++}"
 CXXFLAGS="-std=c++20 -O2 -Wall -Wextra -Werror -pthread"
 BUILD="build"
 CORE_SRC="src/json.cpp src/http.cpp src/llm_client.cpp src/agent.cpp src/web_server.cpp"
-CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp"
+CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp"
 
 mkdir -p "$BUILD"
 
@@ -88,6 +88,16 @@ export LLM="http://127.0.0.1:${MOCK_PORT}/v1"
 E2E="$BUILD/e2e-state"
 rm -rf "$E2E"
 mkdir -p "$E2E"
+PI_STUB="$(pwd)/$BUILD/e2e-pi"
+cat > "$PI_STUB" <<'STUB'
+#!/bin/sh
+echo "ok"
+exit 0
+STUB
+chmod 700 "$PI_STUB"
+export LAC_PI_BIN="$PI_STUB"
+export LAC_PI_TIMEOUT=5000
+trap 'pkill -f "local-agent-core task run .*--state-dir ${E2E}" 2>/dev/null || true; kill "$mock" 2>/dev/null || true' EXIT
 
 "$BUILD/local-agent-core" task submit --prompt-file /dev/stdin \
   --title e2e --state-dir "$E2E" --llm-url "$LLM" --timeout 5000 <<'PROMPT' > "$BUILD/e2e-submit.json"
@@ -116,6 +126,7 @@ assert res.get("result")=="E2E_OK" or res.get("summary")=="E2E_OK", res
 print("  status/result OK:", res["state"])
 PY
 
+pkill -f "local-agent-core task run .*--state-dir ${E2E}" 2>/dev/null || true
 kill "$mock" 2>/dev/null || true
 wait "$mock" 2>/dev/null || true
 trap - EXIT

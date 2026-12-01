@@ -20,7 +20,9 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "harness.hpp"
 #include "model_check.hpp"
+#include "pi_invoker.hpp"
 #include "task_runner.hpp"
 #include "task_store.hpp"
 #include "web_server.hpp"
@@ -393,6 +395,7 @@ static void test_auth_and_errors() {
     ctx.store = store;
     ctx.agent = agent;
     ctx.token = tok;
+    ctx.token_path = tokpath;
     ctx.llm_url = o.base_url;
     ctx.llm_opts = o;
     ctx.transport = mt;
@@ -625,7 +628,116 @@ static void test_worker_unreachable() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_harness_plan_pi_and_resume() {
+    unset_model_env();
+    setenv("LAC_COMPACT_AT", "16", 1);
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("cutil", "Write a tiny C program", "", false, dir + "/work", "scratch");
+    std::filesystem::create_directories(dir + "/work");
+    int pi_calls = 0;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        ++pi_calls;
+        std::filesystem::create_directories(o.cwd);
+        std::ofstream(o.cwd + "/hello.c") << "int main(void){return 0;}\n";
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "wrote hello.c and it compiles";
+        r.session_dir = o.session_dir.empty() ? (dir + "/sess") : o.session_dir;
+        return r;
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"plan\",\"plan\":[{\"id\":\"research\",\"role\":\"research\",\"prompt\":\"outline it\"},{\"id\":\"code\",\"role\":\"code\",\"prompt\":\"write hello.c\"}]}"}}]})JSON"});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    int rc = run_task_worker(store, item.id, o, mt);
+    CHECK_EQ(rc, 0);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("done"));
+    CHECK(pi_calls >= 1);
+    CHECK(done->checkpoint.has_value());
+    CHECK(done->checkpoint->seq >= 1);
+    auto evs = store.events(item.id, 0, 100);
+    int spawned = 0, cps = 0, comps = 0, pi_done = 0;
+    for (const auto& e : evs.events) {
+        if (e.type == "agent.spawned") ++spawned;
+        if (e.type == "checkpoint") ++cps;
+        if (e.type == "compaction") ++comps;
+        if (e.type == "pi.done") ++pi_done;
+    }
+    CHECK(spawned >= 2);
+    CHECK(cps >= 1);
+    CHECK(pi_done >= 1);
+    CHECK(comps >= 1);
+
+    auto item2 = store.create("resume", "continue the utility", "", false, dir + "/work2", "scratch");
+    std::filesystem::create_directories(dir + "/work2");
+    Json hs = Json::object();
+    Json arr = Json::array();
+    Json a = Json::object();
+    a.set("id", "research");
+    a.set("role", "research");
+    a.set("prompt", "outline");
+    arr.push_back(std::move(a));
+    Json b = Json::object();
+    b.set("id", "code");
+    b.set("role", "code");
+    b.set("prompt", "write it");
+    arr.push_back(std::move(b));
+    hs.set("plan", std::move(arr));
+    hs.set("next", 1);
+    hs.set("pi_session", dir + "/sess2");
+    hs.set("notes", "research done");
+    hs.set("planned", true);
+    hs.set("synthesized", false);
+    std::filesystem::create_directories(store.task_dir(item2.id));
+    std::ofstream(store.task_dir(item2.id) + "/harness.json") << hs.dump(2);
+    item2.state = "running";
+    item2.pid = 1;
+    store.save(item2);
+    auto mt2 = std::make_shared<MockTransport>();
+    int pi_calls2 = 0;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        ++pi_calls2;
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "resumed pi work";
+        r.session_dir = o.session_dir;
+        return r;
+    });
+    int rc2 = run_task_worker(store, item2.id, o, mt2);
+    CHECK_EQ(rc2, 0);
+    auto done2 = store.load(item2.id);
+    CHECK(done2.has_value());
+    CHECK_EQ(done2->state, std::string("done"));
+    CHECK(pi_calls2 >= 1);
+    auto evs2 = store.events(item2.id, 0, 100);
+    bool resumed = false;
+    for (const auto& e : evs2.events)
+        if (e.type == "task.resumed" || (e.type == "pi.done")) resumed = true;
+    CHECK(resumed);
+    clear_pi_runner_for_test();
+    unsetenv("LAC_COMPACT_AT");
+    std::filesystem::remove_all(dir);
+}
+
 static void test_worker_happy_and_approval() {
+    unset_model_env();
+    set_pi_runner_for_test([](const PiRunOptions& o) {
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "ok";
+        r.session_dir = o.session_dir;
+        return r;
+    });
     std::string dir = tmpdir();
     TaskStore store(dir);
     auto item = store.create("t", "hello", "", true);
@@ -647,6 +759,7 @@ static void test_worker_happy_and_approval() {
     CHECK(done.has_value());
     CHECK_EQ(done->state, std::string("done"));
     CHECK_EQ(done->result, std::string("ok"));
+    clear_pi_runner_for_test();
     std::filesystem::remove_all(dir);
 }
 
@@ -724,39 +837,63 @@ static void test_llm_usage() {
     CHECK(plain.usage.total_tokens != std::optional<long long>(15));
 
     unset_model_env();
+    set_pi_runner_for_test([](const PiRunOptions& o) {
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "wrote hello.c";
+        r.session_dir = o.session_dir;
+        return r;
+    });
     std::string dir = tmpdir();
     TaskStore store(dir);
     auto item = store.create("t", "hello", "", false);
     auto mt3 = std::make_shared<MockTransport>();
     mt3->queue.push_back({200, "{\"data\":[{\"id\":\"Qwen3.8-27B\"}]}"});
     mt3->queue.push_back({200,
-        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\",\\\"plan\\\":[{\\\"id\\\":\\\"research\\\",\\\"role\\\":\\\"research\\\",\\\"prompt\\\":\\\"outline it\\\"},{\\\"id\\\":\\\"code\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"write hello.c\\\"}]}\"},\"finish_reason\":\"stop\"}],"
         "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}"});
+    mt3->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"outline\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}"});
+    mt3->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5,\"total_tokens\":25}}"});
     LlmClient::Options wo;
     wo.base_url = "http://127.0.0.1:18020/v1";
     CHECK_EQ(run_task_worker(store, item.id, wo, mt3), 0);
     auto done = store.load(item.id);
     CHECK(done.has_value());
     CHECK_EQ(done->state, std::string("done"));
-    CHECK(done->usage_totals.calls >= 1);
+    CHECK(done->usage_totals.calls >= 3);
     CHECK(done->usage_last.has_value());
     CHECK(done->usage_last->error_code == std::nullopt);
     Json pub = store.public_json(*done);
-    CHECK(pub.at("usage").at("totals").at("calls").as_int() >= 1);
-    CHECK(pub.at("usage").at("totals").at("prompt_tokens").as_int() == 12);
-    CHECK(pub.at("usage").at("totals").at("completion_tokens").as_int() == 4);
-    CHECK(pub.at("usage").at("totals").at("total_tokens").as_int() == 16);
+    CHECK(pub.at("usage").at("totals").at("calls").as_int() == 3);
+    CHECK(pub.at("usage").at("totals").at("prompt_tokens").as_int() == 40);
+    CHECK(pub.at("usage").at("totals").at("completion_tokens").as_int() == 11);
+    CHECK(pub.at("usage").at("totals").at("total_tokens").as_int() == 51);
     CHECK(pub.at("usage").at("last").is_object());
     CHECK(pub.at("usage").at("by_subagent").at("hos").is_object());
+    CHECK(pub.at("usage").at("by_subagent").at("hos").at("calls").as_int() == 2);
+    CHECK(pub.at("usage").at("by_subagent").at("hos").at("total_tokens").as_int() == 41);
+    CHECK(pub.at("usage").at("by_subagent").at("research").at("calls").as_int() == 1);
+    CHECK(pub.at("usage").at("by_subagent").at("research").at("total_tokens").as_int() == 10);
     auto evs = store.events(item.id, 0, 100);
     int usage_n = 0;
+    int hos_n = 0;
+    int research_n = 0;
     for (const auto& e : evs.events) {
         if (e.type != "llm.usage") continue;
         ++usage_n;
         CHECK(e.data.contains("seq"));
         CHECK(e.data.contains("ts"));
         CHECK_EQ(e.data.at("task_id").as_string(), item.id);
-        CHECK_EQ(e.data.at("subagent_id").as_string(), std::string("hos"));
+        const std::string sid = e.data.at("subagent_id").as_string();
+        CHECK(sid == "hos" || sid == "research");
+        if (sid == "hos") ++hos_n;
+        if (sid == "research") ++research_n;
         CHECK(e.data.at("error_code").is_null());
         CHECK(!e.data.contains("prompt"));
         CHECK(!e.data.contains("content"));
@@ -767,7 +904,10 @@ static void test_llm_usage() {
         CHECK_EQ(env.at("type").as_string(), std::string("llm.usage"));
         CHECK_EQ(env.at("data").at("seq").as_int(), e.seq);
     }
-    CHECK(usage_n >= 1);
+    CHECK(usage_n == 3);
+    CHECK(hos_n == 2);
+    CHECK(research_n == 1);
+    clear_pi_runner_for_test();
 
     auto itemf = store.create("f", "fail please", "", false);
     auto mt4 = std::make_shared<MockTransport>();
@@ -887,6 +1027,7 @@ int main() {
     test_auth_and_errors();
     test_review_fail_open();
     test_worker_unreachable();
+    test_harness_plan_pi_and_resume();
     test_worker_happy_and_approval();
     test_llm_usage();
     test_web_dashboard_auth_since_and_v6();

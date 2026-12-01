@@ -97,6 +97,8 @@ public:
     const std::string& name() const { return name_; }
 
     void record_event(const std::string& type, const std::string& agent, const std::string& detail);
+    void compact_if_needed();
+    void compact_now();
 
     // Persistence: JSON snapshot of everything the web UI shows.
     Json export_state() const;

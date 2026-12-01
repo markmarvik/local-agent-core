@@ -63,9 +63,12 @@ fields), so aliases such as `hyperqwen` are accepted when the served root
 or metadata identifies a Qwen 3.8+ model. If metadata is insufficient,
 `LAC_MODEL` / `LAC_MODEL_ALLOWLIST` (comma-separated, plus a built-in
 `hyperqwen` entry) is the fallback. Context length is `max_model_len`
-from `/v1/models` when present, otherwise `60000` (override with
+is capped at `60000` by default because that is the ops limit, even when
+`/v1/models` reports a larger `max_model_len` (override with
 `LAC_CONTEXT_LEN`). Compaction runs at about 70% of that window, minus
-room for the reply (`LAC_COMPACT_AT` overrides the threshold). If
+room for the reply (`LAC_COMPACT_AT` overrides the threshold). Coding
+steps are delegated to the same Pi invocation the companion job queue
+uses (`LAC_PI_BIN`, `LAC_PI_THINKING`, `LAC_PI_TIMEOUT`). If
 HyperQwen is down, submit still returns an id and the worker fails fast
 with a JSON `error` on status/result (non-zero exit on the worker only).
 This process does not start or configure HyperQwen. Set `LAC_LLM_API_KEY`

@@ -221,6 +221,17 @@ int run_server(const la::Cli& cli) {
         std::cerr << "{\"error\":\"failed to bind requested address\",\"code\":\"bind_failed\"}\n";
         return 1;
     }
+    {
+        auto listed = store->list(100, "");
+        for (const auto& t : listed.tasks) {
+            if (t.state != "running" && t.state != "queued" && t.state != "waiting_approval")
+                continue;
+            if (t.pid > 0 && ::kill(static_cast<pid_t>(t.pid), 0) == 0)
+                continue;
+            std::string err;
+            la::spawn_task_worker(spawn_cli, t.id, exe, err);
+        }
+    }
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     if (server.api_on_separate_listener()) {
