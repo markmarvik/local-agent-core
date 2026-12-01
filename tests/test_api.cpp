@@ -2197,6 +2197,279 @@ static void test_direct_answer_skips_pi() {
     std::filesystem::remove_all(dir);
 }
 
+struct PanelTransport : HttpTransport {
+    std::mutex mu;
+    int inflight = 0;
+    int max_inflight = 0;
+    int panel_calls = 0;
+    int delay_ms = 150;
+    std::set<int> fail_panelists;
+    std::vector<std::string> panel_bodies;
+    std::string synth_body;
+    int synth_calls = 0;
+    std::function<void(int)> on_panel;
+    std::optional<UpstreamResponse> request(
+        const std::string&, int, const std::string&, const std::string& path,
+        const std::vector<std::pair<std::string, std::string>>&, const std::string& body) override {
+        if (path.find("/models") != std::string::npos)
+            return UpstreamResponse{200, R"({"data":[{"id":"Qwen3.8-27B"}]})"};
+        auto reply = [](const std::string& c) {
+            Json msg = Json::object();
+            msg.set("role", "assistant");
+            msg.set("content", c);
+            Json ch = Json::object();
+            ch.set("message", msg);
+            Json arr = Json::array();
+            arr.push_back(ch);
+            Json usage = Json::object();
+            usage.set("prompt_tokens", 40);
+            usage.set("completion_tokens", 8);
+            usage.set("total_tokens", 48);
+            Json j = Json::object();
+            j.set("choices", arr);
+            j.set("usage", usage);
+            return j.dump();
+        };
+        if (body.find("Role: Synthesizer") != std::string::npos) {
+            std::lock_guard<std::mutex> lock(mu);
+            synth_body = body;
+            ++synth_calls;
+            return UpstreamResponse{200, reply("merged view")};
+        }
+        int idx = 0;
+        auto p = body.find("Panelist ");
+        if (p != std::string::npos) idx = std::atoi(body.c_str() + p + 9);
+        int call = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            panel_bodies.push_back(body);
+            call = ++panel_calls;
+            ++inflight;
+            if (inflight > max_inflight) max_inflight = inflight;
+        }
+        if (on_panel) on_panel(call);
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            --inflight;
+        }
+        if (fail_panelists.count(idx)) return UpstreamResponse{500, R"({"error":"boom"})"};
+        return UpstreamResponse{200, reply("view from panelist " + std::to_string(idx))};
+    }
+};
+
+struct PanelRun {
+    WorkItem item;
+    std::vector<EventRec> events;
+    int rc = -1;
+    int pi_calls = 0;
+    long long ms = 0;
+};
+
+static PanelRun run_panel_task(std::shared_ptr<PanelTransport> mt, int n, const std::vector<std::string>& personas,
+                               const char* limit, std::function<void(const std::string&, const std::string&)> setup = {}) {
+    unset_model_env();
+    std::string dir = tmpdir();
+    std::string slots = dir + "/slots";
+    const char* prev = std::getenv("LAC_LLM_SLOT_DIR");
+    std::string prev_s = prev ? prev : "";
+    setenv("LAC_LLM_SLOT_DIR", slots.c_str(), 1);
+    if (limit) setenv("LAC_MAX_CONCURRENT_LLM", limit, 1);
+    else unsetenv("LAC_MAX_CONCURRENT_LLM");
+    TaskStore store(dir);
+    PanelRun out;
+    auto item = store.create("panel", "Should we adopt tabs or spaces?", "", false, dir + "/work", "");
+    item.kind = "panel";
+    item.panel_size = n;
+    item.personas = personas;
+    store.save(item);
+    if (setup) setup(dir, item.id);
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        ++out.pi_calls;
+        PiRunResult r;
+        r.session_dir = o.session_dir;
+        return r;
+    });
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    auto t0 = std::chrono::steady_clock::now();
+    out.rc = run_task_worker(store, item.id, lo, mt);
+    out.ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    clear_pi_runner_for_test();
+    out.item = *store.load(item.id);
+    out.events = store.events(item.id, 0, 500).events;
+    if (prev) setenv("LAC_LLM_SLOT_DIR", prev_s.c_str(), 1);
+    else unsetenv("LAC_LLM_SLOT_DIR");
+    unsetenv("LAC_MAX_CONCURRENT_LLM");
+    std::filesystem::remove_all(dir);
+    return out;
+}
+
+static std::set<std::string> usage_sids(const PanelRun& r) {
+    std::set<std::string> s;
+    for (const auto& e : r.events)
+        if (e.type == "llm.usage") s.insert(e.data.at("subagent_id").as_string());
+    return s;
+}
+
+static void test_panel_spec_and_cli() {
+    PanelSpec spec;
+    std::string err;
+    CHECK(parse_panel_spec(Json::parse(R"({"prompt":"x"})"), spec, err));
+    CHECK(!spec.panel);
+    CHECK(parse_panel_spec(Json::parse(R"({"prompt":"x","kind":"panel"})"), spec, err));
+    CHECK(spec.panel);
+    CHECK_EQ(spec.size, 4);
+    CHECK(parse_panel_spec(Json::parse(R"({"prompt":"x","kind":"panel","panel_size":6,"personas":["Skeptic","Optimist"]})"), spec, err));
+    CHECK_EQ(spec.size, 6);
+    CHECK_EQ(spec.personas.size(), static_cast<std::size_t>(2));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":2})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":7})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":"4"})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":3,"personas":["a","b","c","d"]})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","personas":[1]})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","personas":[""]})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(std::string(R"({"kind":"panel","personas":[")") + std::string(201, 'p') + "\"]}"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"swarm"})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","require_approval":true})"), spec, err));
+    CHECK(!err.empty());
+    setenv("LAC_PANEL_CONTEXT", "22000", 1);
+    CHECK_EQ(panel_context_tokens(), 22000LL);
+    unsetenv("LAC_PANEL_CONTEXT");
+    CHECK_EQ(panel_context_tokens(), 24000LL);
+
+    Cli cli;
+    auto st = parse_cli({"panel", "submit", "--topic-file", "t.txt", "--n", "5", "--personas-file", "p.txt"}, cli);
+    CHECK(st.ok);
+    CHECK(cli.mode == Cli::Mode::Task);
+    CHECK(cli.task == Cli::TaskCmd::Submit);
+    CHECK_EQ(cli.kind, std::string("panel"));
+    CHECK_EQ(cli.panel_size, 5);
+    CHECK_EQ(cli.prompt_file, std::string("t.txt"));
+    CHECK_EQ(cli.personas_file, std::string("p.txt"));
+    Cli bad;
+    CHECK(!parse_cli({"panel", "submit", "--n", "x"}, bad).ok);
+    Cli bad2;
+    CHECK(!parse_cli({"panel", "status"}, bad2).ok);
+
+    std::string dir = tmpdir();
+    ApiContext ctx;
+    ctx.store = std::make_shared<TaskStore>(dir);
+    ctx.token = "tok-0123456789abcdef";
+    auto post = [&](const std::string& body) {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/api/v1/tasks";
+        req.headers = {{"authorization", "Bearer tok-0123456789abcdef"}};
+        req.body = body;
+        return handle_v1(req, ctx);
+    };
+    auto r = post(R"({"kind":"panel","topic":"tabs or spaces","panel_size":3,"personas":["Skeptic"]})");
+    CHECK_EQ(r.status, 201);
+    Json j = Json::parse(r.body);
+    CHECK_EQ(j.at("kind").as_string(), std::string("panel"));
+    CHECK_EQ(j.at("panel_size").as_int(), 3LL);
+    auto saved = ctx.store->load(j.at("id").as_string());
+    CHECK(saved && saved->kind == "panel" && saved->panel_size == 3 && saved->personas.size() == 1);
+    CHECK_EQ(saved->prompt, std::string("tabs or spaces"));
+    CHECK_EQ(post(R"({"kind":"panel","prompt":"x","panel_size":9})").status, 422);
+    auto plain = post(R"({"prompt":"x"})");
+    CHECK_EQ(plain.status, 201);
+    CHECK_EQ(Json::parse(plain.body).at("kind").as_string(), std::string("task"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_panel_concurrency_and_usage() {
+    auto mt = std::make_shared<PanelTransport>();
+    auto r = run_panel_task(mt, 3, {"Skeptic", "Optimist"}, "3");
+    CHECK_EQ(r.rc, 0);
+    CHECK_EQ(r.item.state, std::string("done"));
+    CHECK_EQ(r.item.result, std::string("merged view"));
+    CHECK_EQ(mt->panel_calls, 3);
+    CHECK_EQ(mt->max_inflight, 3);
+    CHECK_EQ(r.pi_calls, 0);
+    auto sids = usage_sids(r);
+    for (const char* s : {"panel-1", "panel-2", "panel-3", "synthesizer"}) CHECK(sids.count(s) == 1);
+    CHECK(sids.count("hos") == 0);
+    for (const auto& b : mt->panel_bodies) {
+        CHECK(b.find("\"tools\"") == std::string::npos);
+        CHECK(b.find("Should we adopt tabs or spaces?") != std::string::npos);
+    }
+    bool skeptic = false;
+    for (const auto& b : mt->panel_bodies)
+        if (b.find("Panelist 1") != std::string::npos && b.find("Persona: Skeptic") != std::string::npos) skeptic = true;
+    CHECK(skeptic);
+    CHECK(mt->synth_body.find("Should we adopt tabs or spaces?") != std::string::npos);
+    for (int i = 1; i <= 3; ++i)
+        CHECK(mt->synth_body.find("view from panelist " + std::to_string(i)) != std::string::npos);
+    CHECK(mt->synth_body.find("Panelist 2 (Optimist)") != std::string::npos);
+    CHECK(mt->synth_body.find("agreements") != std::string::npos);
+    CHECK(mt->synth_body.find("disagreements") != std::string::npos);
+    CHECK(mt->synth_body.find("recommendation") != std::string::npos);
+    int agents = 0;
+    for (const auto& a : r.item.agents)
+        if (a.id.rfind("panel-", 0) == 0) ++agents;
+    CHECK_EQ(agents, 3);
+
+    auto m2 = std::make_shared<PanelTransport>();
+    auto r2 = run_panel_task(m2, 5, {}, "2");
+    CHECK_EQ(r2.item.state, std::string("done"));
+    CHECK_EQ(m2->panel_calls, 5);
+    CHECK_EQ(m2->max_inflight, 2);
+
+    auto m1 = std::make_shared<PanelTransport>();
+    auto r1 = run_panel_task(m1, 4, {}, nullptr);
+    CHECK_EQ(r1.item.state, std::string("done"));
+    CHECK_EQ(m1->max_inflight, 1);
+    CHECK(r1.ms >= 4 * 150);
+}
+
+static void test_panel_partial_failure_and_cancel() {
+    auto mt = std::make_shared<PanelTransport>();
+    mt->fail_panelists = {2};
+    auto r = run_panel_task(mt, 3, {}, "3");
+    CHECK_EQ(r.item.state, std::string("done"));
+    CHECK_EQ(mt->synth_calls, 1);
+    CHECK(mt->synth_body.find("view from panelist 1") != std::string::npos);
+    CHECK(mt->synth_body.find("view from panelist 3") != std::string::npos);
+    CHECK(mt->synth_body.find("Failed panelists: panel-2") != std::string::npos);
+    bool err_usage = false;
+    for (const auto& e : r.events)
+        if (e.type == "llm.usage" && e.data.at("subagent_id").as_string() == "panel-2" &&
+            e.data.at("error_code").is_string())
+            err_usage = true;
+    CHECK(err_usage);
+
+    auto m2 = std::make_shared<PanelTransport>();
+    m2->fail_panelists = {1, 3};
+    auto r2 = run_panel_task(m2, 3, {}, "3");
+    CHECK_EQ(r2.item.state, std::string("failed"));
+    CHECK(r2.item.error.find("fewer than 2") != std::string::npos);
+    CHECK_EQ(m2->synth_calls, 0);
+    CHECK_EQ(r2.rc, 1);
+
+    auto m3 = std::make_shared<PanelTransport>();
+    std::string cdir, cid;
+    m3->on_panel = [&](int call) {
+        if (call == 1) {
+            TaskStore api(cdir);
+            api.request_cancel(cid);
+        }
+    };
+    auto r3 = run_panel_task(m3, 6, {}, nullptr, [&](const std::string& d, const std::string& id) {
+        cdir = d;
+        cid = id;
+    });
+    CHECK_EQ(r3.item.state, std::string("canceled"));
+    CHECK_EQ(m3->synth_calls, 0);
+    CHECK(m3->panel_calls < 6);
+    CHECK_EQ(r3.rc, 0);
+    bool result_ev = false;
+    for (const auto& e : r3.events)
+        if (e.type == "task.result") result_ev = true;
+    CHECK(!result_ev);
+}
+
 static void test_event_seq_multiprocess() {
     std::string dir = tmpdir();
     std::string id;
@@ -2706,6 +2979,9 @@ int main() {
     test_supervisor_redirect_pause_stop();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
+    test_panel_spec_and_cli();
+    test_panel_concurrency_and_usage();
+    test_panel_partial_failure_and_cancel();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";
