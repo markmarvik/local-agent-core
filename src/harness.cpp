@@ -472,6 +472,10 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                                      ? default_pi_session_dir(id, step.id)
                                      : hst.pi_session;
                 hst.pi_session = po.session_dir;
+                po.should_stop = [&store, &item]() {
+                    WorkItem probe = item;
+                    return canceled(store, probe, g_worker_stop);
+                };
                 write_state(store, id, hst);
                 PiRunResult pr = pi(po);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);

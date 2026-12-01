@@ -197,6 +197,8 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     std::string text;
     auto start = std::chrono::steady_clock::now();
     bool timed_out = false;
+    bool stopped = false;
+    auto last_stop_check = start;
     int status = 0;
     bool exited = false;
 
@@ -227,7 +229,12 @@ PiRunResult run_pi(const PiRunOptions& opts) {
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                            std::chrono::steady_clock::now() - start)
                            .count();
-        if (elapsed >= timeout_ms) {
+        auto now = std::chrono::steady_clock::now();
+        if (!stopped && opts.should_stop && now - last_stop_check >= std::chrono::milliseconds(500)) {
+            last_stop_check = now;
+            stopped = opts.should_stop();
+        }
+        if (!timed_out && (elapsed >= timeout_ms || stopped)) {
             timed_out = true;
             ::kill(-pid, SIGTERM);
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -268,7 +275,8 @@ PiRunResult run_pi(const PiRunOptions& opts) {
 
     if (WIFEXITED(status)) out.exit_code = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) out.exit_code = 128 + WTERMSIG(status);
-    if (timed_out) out.error = out.error.empty() ? "pi timed out" : out.error;
+    if (stopped) out.error = "canceled";
+    else if (timed_out) out.error = out.error.empty() ? "pi timed out" : out.error;
     if (text.empty()) text = buf;
     out.text = text;
     out.ok = !timed_out && out.exit_code == 0 && !out.aborted && out.error.empty() &&

@@ -12,6 +12,7 @@ struct PiRunOptions {
     std::string bin;
     std::string thinking;
     int timeout_ms = 0;
+    std::function<bool()> should_stop;
 };
 
 struct PiRunResult {

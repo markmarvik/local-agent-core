@@ -1384,6 +1384,33 @@ static void test_serve_survives_workers() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_pi_run_honours_cancel() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("lac-pi-cancel-" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    fs::path fake = dir / "fake-pi";
+    std::ofstream(fake) << "#!/bin/sh\nexec sleep 30\n";
+    fs::permissions(fake, fs::perms::owner_all);
+    set_pi_runner_for_test(nullptr);
+    PiRunOptions po;
+    po.cwd = dir.string();
+    po.prompt = "x";
+    po.bin = fake.string();
+    po.session_dir = (dir / "session").string();
+    po.timeout_ms = 60000;
+    int polls = 0;
+    po.should_stop = [&polls]() { return ++polls >= 2; };
+    auto t0 = std::chrono::steady_clock::now();
+    PiRunResult pr = run_pi(po);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(!pr.ok);
+    CHECK_EQ(pr.error, std::string("canceled"));
+    CHECK(ms < 5000);
+    CHECK(polls >= 2);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     test_model_check();
     test_model_unreachable();
@@ -1400,6 +1427,7 @@ int main() {
     test_web_dashboard_auth_since_and_v6();
     test_compaction_events();
     test_serve_survives_workers();
+    test_pi_run_honours_cancel();
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;
