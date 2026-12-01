@@ -25,6 +25,9 @@ std::vector<std::string> git_env() {
     env.push_back("PATH=/usr/bin:/bin");
     env.push_back("GIT_TERMINAL_PROMPT=0");
     env.push_back("GIT_OPTIONAL_LOCKS=0");
+    env.push_back("GIT_CONFIG_NOSYSTEM=1");
+    env.push_back("GIT_CONFIG_GLOBAL=/dev/null");
+    env.push_back("GIT_PAGER=cat");
     env.push_back("LC_ALL=C");
     if (const char* home = std::getenv("HOME")) env.push_back(std::string("HOME=") + home);
     if (const char* tz = std::getenv("TZ")) env.push_back(std::string("TZ=") + tz);
@@ -32,9 +35,21 @@ std::vector<std::string> git_env() {
 }
 
 CmdResult git(const std::string& cwd, const std::vector<std::string>& args) {
-    std::vector<std::string> argv;
-    argv.push_back(kGit);
-    argv.insert(argv.end(), args.begin(), args.end());
+    std::vector<std::string> argv = {
+        kGit,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    };
+    if (!args.empty()) {
+        argv.push_back(args.front());
+        if (args.front() == "diff") {
+            argv.push_back("--no-ext-diff");
+            argv.push_back("--no-textconv");
+        }
+        argv.insert(argv.end(), args.begin() + 1, args.end());
+    }
     return run_cmd(argv, cwd, kGitTimeoutMs, git_env());
 }
 

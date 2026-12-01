@@ -18,6 +18,9 @@ namespace la {
 
 namespace {
 
+constexpr int kScheduleMax = 50;
+
+
 class DirLock {
 public:
     explicit DirLock(const std::string& dir) {
@@ -217,6 +220,19 @@ std::optional<Schedule> ScheduleStore::create(const std::string& title, const st
     }
     std::lock_guard<std::mutex> lock(mu_);
     DirLock dirlock(root_ + "/schedules");
+    int n = 0;
+    std::error_code ec;
+    for (auto& ent : std::filesystem::directory_iterator(root_ + "/schedules", ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        auto name = ent.path().filename().string();
+        if (name.size() < 6 || name.substr(name.size() - 5) != ".json") continue;
+        if (valid_id(name.substr(0, name.size() - 5))) ++n;
+    }
+    if (n >= kScheduleMax) {
+        err_code = "schedule_limit";
+        err_msg = "at most 50 schedules are allowed";
+        return std::nullopt;
+    }
     Schedule s;
     s.id = TaskStore::new_id('s');
     s.title = title.empty() ? "untitled" : title;

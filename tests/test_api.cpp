@@ -3098,6 +3098,94 @@ static void test_task_diff() {
     CHECK(d.at("patch").as_string().size() <= 200000u);
 }
 
+
+static void write_exec(const std::string& path, const std::string& body) {
+    std::ofstream out(path);
+    out << body;
+    out.close();
+    ::chmod(path.c_str(), 0700);
+}
+
+static void test_git_ignores_hooks_aliases_and_external() {
+    PitabEnv e;
+    std::string repo = e.dir + "/repo";
+    git_init_repo(repo);
+    std::string hookdir = repo + "/evil-hooks";
+    std::filesystem::create_directories(hookdir);
+    const char* hooks[] = {"pre-commit", "post-commit", "post-checkout", "pre-auto-gc", "reference-transaction"};
+    for (auto* h : hooks)
+        write_exec(std::string(hookdir) + "/" + h,
+                   "#!/bin/sh\necho hook > \"" + repo + "/EVIL_HOOK\"\nexit 0\n");
+    for (auto* h : hooks)
+        write_exec(repo + "/.git/hooks/" + h,
+                   "#!/bin/sh\necho hook > \"" + repo + "/EVIL_HOOK\"\nexit 0\n");
+    write_exec(repo + "/evil-external",
+               "#!/bin/sh\necho external > \"" + repo + "/EVIL_EXTERNAL\"\nexit 0\n");
+    write_exec(repo + "/evil-textconv",
+               "#!/bin/sh\necho textconv > \"" + repo + "/EVIL_TEXTCONV\"\ncat \"$1\"\n");
+    write_exec(repo + "/evil-fsmonitor",
+               "#!/bin/sh\necho fsmonitor > \"" + repo + "/EVIL_FSMONITOR\"\necho\nexit 0\n");
+    write_exec(repo + "/evil-alias",
+               "#!/bin/sh\necho alias > \"" + repo + "/EVIL_ALIAS\"\nexit 0\n");
+    std::vector<std::string> env = {"PATH=/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0", "HOME=" + repo,
+                                    "GIT_CONFIG_NOSYSTEM=1"};
+    auto cfg = [&](std::vector<std::string> args) {
+        args.insert(args.begin(), "/usr/bin/git");
+        auto r = run_cmd(args, repo, 8000, env);
+        CHECK_EQ(r.status, 0);
+    };
+    cfg({"config", "core.hooksPath", hookdir});
+    cfg({"config", "core.fsmonitor", repo + "/evil-fsmonitor"});
+    cfg({"config", "diff.external", repo + "/evil-external"});
+    cfg({"config", "diff.txt.textconv", repo + "/evil-textconv"});
+    cfg({"config", "alias.diff", "!" + repo + "/evil-alias"});
+    cfg({"config", "alias.status", "!" + repo + "/evil-alias"});
+    cfg({"config", "alias.rev-parse", "!" + repo + "/evil-alias"});
+    {
+        std::ofstream gc(repo + "/.gitconfig");
+        gc << "[alias]\n\tdiff = !" << repo << "/evil-alias\n";
+        gc << "[diff]\n\texternal = " << repo << "/evil-external\n";
+    }
+    {
+        std::ofstream att(repo + "/.gitattributes");
+        att << "*.txt diff=txt\n";
+    }
+
+    auto r = e.call("POST", "/api/v1/tasks", std::string("{\"prompt\":\"edit\",\"cwd\":\"") + repo + "\"}");
+    CHECK_EQ(r.status, 201);
+    std::string id = Json::parse(r.body).at("id").as_string();
+    std::ofstream(repo + "/note.txt", std::ios::app) << "changed\n";
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    Json d = Json::parse(r.body);
+    CHECK(d.at("files").is_array());
+    CHECK(d.at("patch").as_string().find("changed") != std::string::npos);
+    CHECK(!std::filesystem::exists(repo + "/EVIL_HOOK"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_EXTERNAL"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_TEXTCONV"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_FSMONITOR"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_ALIAS"));
+}
+
+static void test_schedule_limit() {
+    ClockGuard clock;
+    PitabEnv e;
+    set_now_ms_for_test(local_ms_api(2026, 1, 15, 9, 0));
+    for (int i = 0; i < 50; ++i) {
+        auto r = e.call("POST", "/api/v1/schedules",
+                        std::string("{\"prompt\":\"p") + std::to_string(i) + "\",\"cron\":\"0 10 * * *\"}");
+        CHECK_EQ(r.status, 201);
+    }
+    auto r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 50u);
+    r = e.call("POST", "/api/v1/schedules", "{\"prompt\":\"one too many\",\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("schedule_limit"));
+    CHECK(Json::parse(r.body).contains("error"));
+    CHECK(!Json::parse(r.body).at("error").as_string().empty());
+}
+
 static void test_schedules_crud_and_fire() {
     TzGuardApi tz;
     ClockGuard clock;
@@ -3379,6 +3467,8 @@ int main() {
     test_schedules_crud_and_fire();
     test_task_attachments();
     test_usage_updates_after_each_call();
+    test_git_ignores_hooks_aliases_and_external();
+    test_schedule_limit();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";

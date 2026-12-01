@@ -325,7 +325,9 @@ HttpResponse post_schedule(const HttpRequest& req, ApiContext& ctx) {
     std::string code, msg;
     auto s = ctx.schedules->create(title, prompt, cron, cwd, enabled, require_approval, code, msg);
     if (!s) {
-        int status = code == "invalid_cron" || code == "invalid_request" ? 422 : 500;
+        int status = (code == "invalid_cron" || code == "invalid_request" || code == "schedule_limit")
+                         ? 422
+                         : 500;
         return api_error(status, code.empty() ? "invalid_request" : code, msg);
     }
     return ok_json(ctx.schedules->public_json(*s), 201);
