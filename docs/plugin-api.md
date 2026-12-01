@@ -196,12 +196,13 @@ Task model:
 ### `POST /api/v1/tasks`
 
 ```json
-{ "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false }
+{ "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false, "supervise": true }
 ```
 
 - `prompt` is required (alias: `brief`).
 - `title` is optional (default `untitled`).
 - `require_approval`, if true, moves the task to `waiting_approval` after the first checkpoint and emits `approval.requested`.
+- `supervise`, if true, runs the supervisor after every step (see Supervisor below). When omitted it defaults to `LAC_SUPERVISOR`; a non-boolean value is `422`. The task model includes `supervise`.
 - `cwd` is an optional working directory the harness (and later, Pi-driven sub-agents) should use.
 - `project` is an optional project or companion id. Both are stored and returned; they do not execute anything.
 - Returns `201` and the task model (worker starts detached).
@@ -245,7 +246,7 @@ SSE stream) returns `400` `invalid_request`.
 - Resume with `Last-Event-ID` and/or `?since=<seq>`
 - Event types: `task.created`, `task.state`, `agent.spawned`,
   `agent.message`, `checkpoint`, `compaction`, `approval.requested`,
-  `task.result`, `error`, `llm.usage`
+  `task.result`, `error`, `llm.usage`, `supervisor.decision`
 
 Each time context is actually compacted, the worker emits exactly one
 `compaction` event. `data` includes `agent` (the compacting agent name),
@@ -359,6 +360,72 @@ data: {"seq":7,"ts_ms":0,"type":"approval.requested","task_id":"t0123456789abcde
 
 ```
 
+## Supervisor
+
+Opt-in per task (`"supervise": true`, CLI `--supervise` / `--no-supervise`)
+or for every task by default with `LAC_SUPERVISOR=1`. It is strictly
+sequential and there is no supervisor process: the worker runs a step to
+completion, then makes one supervisor model call about that step before it
+starts the next one.
+
+The supervisor uses the same model with its own context budget
+(`LAC_SUPERVISOR_CONTEXT`, default 30000 tokens) and a fresh context each
+pass. Its system message follows the same byte-stable pattern as the other
+agents, with a fixed supervisor role preamble. It sees the step's id,
+role, instructions, status, retries used, the remaining plan and the
+step's result and logs, clipped to fit its budget.
+
+The supervisor has no tools. Its reply is parsed into a closed set of
+decisions, and anything else becomes `pause`:
+
+- `continue`: go on to the next step.
+- `retry`: run the same step again. The step's role and instructions stay
+  the same; the supervisor's `guidance` (at most 500 characters) is appended
+  for that retry only, framed as a note that cannot add work. Retries are
+  capped per step (`LAC_SUPERVISOR_MAX_RETRIES`, default 2). A retry past
+  the cap becomes `pause`.
+- `redirect`: drop or reorder the remaining steps. `plan` is a list of
+  remaining step ids (`["c","b"]`). Redirect can never add a step, change a
+  step's role, or change its instructions; a plan with new steps, prompts,
+  roles or unknown ids becomes `pause`, and so does an empty plan.
+  Redirects are capped per task (`LAC_SUPERVISOR_MAX_REDIRECTS`, default
+  2), and one past the cap becomes `pause`.
+- `pause`: keep the step's result and pause the task with the normal pause
+  flag. `POST /api/v1/tasks/<id>/resume` continues with the next step.
+- `stop`: end the task as `canceled` with error `stopped by supervisor`.
+
+Capability limit: the supervisor has no tools and can only continue,
+retry, redirect, pause or stop. The hard limits are structural: it cannot
+add steps, change roles or instructions, or run anything itself.
+In addition, retry guidance that mentions deleting, `rm`, pushing,
+sending, email, publishing, deploying, merging, buying, paying, spending or
+transferring becomes `pause` with reason `capability limit: ...`. This word
+list is a best-effort denylist, not a security boundary. An unknown
+decision, missing guidance or malformed output also becomes `pause`. If the
+supervisor call fails, the result is `pause`, and the failed call still
+emits `llm.usage` with `subagent_id` `supervisor`. If the worker is
+canceled or stopped during the supervisor call, the task halts the same
+way as any other cancel, without pausing.
+
+Failed steps: with `supervise` on, a Pi step that fails or times out goes
+to the supervisor instead of failing the task right away. `retry`
+reruns it. `pause` keeps the step, and resume reruns it. `stop` ends the
+task as `canceled`. `continue` or `redirect` after a failed step fails the
+task with the step's error. A canceled Pi step never reaches the
+supervisor.
+
+Each pass emits one `llm.usage` with `subagent_id` `supervisor` and one
+`supervisor.decision` event:
+
+```json
+{"type":"supervisor.decision","data":{"decision":"retry","step":"build","reason":"tests fail on empty input","retry":1,"max_retries":2}}
+```
+
+`reason` is one line of at most 200 characters. Guidance and plan text are
+not copied into events. `retry` and `max_retries` appear only on retry,
+and `plan_steps` only on redirect. While the supervisor runs, the task's
+`agents` list shows a `supervisor` node as `active`.
+
 ## Model and compaction
 
 Workers call `GET /v1/models` on the configured LLM base URL (default
@@ -414,6 +481,10 @@ Environment (never print secret values):
   owned by the user with mode 0600 or it is ignored with a warning. The
   order is `--api-key`, then `LAC_LLM_API_KEY`, then the file.
 - `LAC_LLM_TIMEOUT_MS` — upstream read timeout (default 600000)
+- `LAC_SUPERVISOR` — supervise tasks by default (`1`/`true`)
+- `LAC_SUPERVISOR_MAX_RETRIES` — retries per step before pausing (default 2)
+- `LAC_SUPERVISOR_MAX_REDIRECTS` — redirects per task before pausing (default 2)
+- `LAC_SUPERVISOR_CONTEXT` — supervisor context budget in tokens (default 30000)
 - `LAC_MAX_CONCURRENT_LLM` — concurrent model calls (default 1)
 - `LAC_LLM_SLOT_DIR` — semaphore slot directory
 - `LAC_MODEL` — preferred model id
@@ -426,6 +497,7 @@ Environment (never print secret values):
 
 ```bash
 ./scripts/lac task submit --prompt-file ./prompt.txt
+./scripts/lac task submit --supervise --prompt-file ./prompt.txt
 ./scripts/lac task status <id>
 ./scripts/lac task result <id>
 ./scripts/lac task list

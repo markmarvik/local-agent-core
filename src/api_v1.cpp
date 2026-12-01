@@ -1,4 +1,5 @@
 #include "api_v1.hpp"
+#include "harness.hpp"
 
 #include "api_auth.hpp"
 #include "model_check.hpp"
@@ -118,6 +119,12 @@ HttpResponse create_task(const HttpRequest& req, ApiContext& ctx) {
             return api_error(422, "invalid_request", "invalid parent_id");
     }
     bool require_approval = body.at("require_approval").as_bool(false);
+    bool supervise = supervise_by_default();
+    if (body.contains("supervise") && !body.at("supervise").is_null()) {
+        if (!body.at("supervise").is_bool())
+            return api_error(422, "invalid_request", "supervise must be a boolean");
+        supervise = body.at("supervise").as_bool();
+    }
     std::string cwd, project;
     if (body.contains("cwd") && !body.at("cwd").is_null()) {
         if (!body.at("cwd").is_string())
@@ -150,6 +157,10 @@ HttpResponse create_task(const HttpRequest& req, ApiContext& ctx) {
     }
 
     WorkItem item = ctx.store->create(title, prompt, parent_id, require_approval, cwd, project);
+    if (supervise) {
+        item.supervise = true;
+        ctx.store->save(item);
+    }
     if (!key.empty()) ctx.store->remember_idempotency(key, req.body, item.id);
     if (ctx.spawn) ctx.spawn(item.id);
     auto saved = ctx.store->load(item.id);

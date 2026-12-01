@@ -41,6 +41,8 @@ std::string usage_text() {
         "  --cwd PATH         working directory for the task\n"
         "  --project NAME     project or companion id\n"
         "  --require-approval pause for approve/deny before finishing\n"
+        "  --supervise        review each step with the supervisor (default: LAC_SUPERVISOR)\n"
+        "  --no-supervise     run without the supervisor\n"
         "  --idempotency-key K  replay-safe submit key\n"
         "  --help             this text\n"
         "\n"
@@ -95,6 +97,8 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
         else if (a == "--cwd") cli.cwd = next("--cwd");
         else if (a == "--project") cli.project = next("--project");
         else if (a == "--require-approval") cli.require_approval = true;
+        else if (a == "--supervise") cli.supervise = true;
+        else if (a == "--no-supervise") cli.supervise = false;
         else if (a == "--idempotency-key") cli.idempotency_key = next("--idempotency-key");
         else if (a == "--help" || a == "-h") cli.help = true;
         else if (a == "serve" && cli.mode == Cli::Mode::Repl) {
