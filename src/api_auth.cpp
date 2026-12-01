@@ -1,6 +1,7 @@
 #include "api_auth.hpp"
 #include <cstdlib>
 
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -40,18 +41,52 @@ static std::string random_hex(std::size_t nbytes) {
     return out;
 }
 
-std::string load_api_token(const std::string& path) {
-    std::filesystem::path p(path);
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(p, ec))
-        throw std::runtime_error("API token file is missing");
+PrivateRead read_private_file(const std::string& path, std::string& out) {
+    out.clear();
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? PrivateRead::missing : PrivateRead::unsafe;
     struct stat st {};
-    if (::stat(p.c_str(), &st) != 0)
-        throw std::runtime_error("cannot stat API token file");
-    if (st.st_mode & (S_IRGRP | S_IWGRP | S_IXGRP | S_IROTH | S_IWOTH | S_IXOTH))
-        throw std::runtime_error("API token file is group- or world-readable");
-    std::ifstream in(p);
-    std::string tok((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        return PrivateRead::error;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != ::getuid() || (st.st_mode & (S_IRWXG | S_IRWXO))) {
+        ::close(fd);
+        return PrivateRead::unsafe;
+    }
+    char buf[4096];
+    while (true) {
+        ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            ::close(fd);
+            out.clear();
+            return PrivateRead::error;
+        }
+        if (n == 0) break;
+        out.append(buf, static_cast<std::size_t>(n));
+        if (out.size() > (1u << 20)) {
+            ::close(fd);
+            out.clear();
+            return PrivateRead::error;
+        }
+    }
+    ::close(fd);
+    return PrivateRead::ok;
+}
+
+std::string load_api_token(const std::string& path) {
+    std::string tok;
+    switch (read_private_file(path, tok)) {
+        case PrivateRead::ok:
+            break;
+        case PrivateRead::missing:
+            throw std::runtime_error("API token file is missing");
+        case PrivateRead::unsafe:
+            throw std::runtime_error("API token file must be a regular 0600 file owned by this user");
+        default:
+            throw std::runtime_error("cannot read API token file");
+    }
     while (!tok.empty() && (tok.back() == '\n' || tok.back() == '\r' || tok.back() == ' ' || tok.back() == '\t'))
         tok.pop_back();
     if (tok.size() < 16)
@@ -79,22 +114,19 @@ std::string resolve_llm_api_key(const std::string& explicit_key, std::string& wa
     const char* env = std::getenv("LAC_LLM_API_KEY");
     if (env && *env) return env;
     std::string path = llm_key_path_from_env();
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0) return {};
-    if (!S_ISREG(st.st_mode)) {
-        warning = "LLM API key file is not a regular file; ignoring it";
-        return {};
+    std::string key;
+    switch (read_private_file(path, key)) {
+        case PrivateRead::ok:
+            break;
+        case PrivateRead::missing:
+            return {};
+        case PrivateRead::unsafe:
+            warning = "LLM API key file must be a regular 0600 file owned by this user; ignoring it";
+            return {};
+        default:
+            warning = "cannot read LLM API key file; ignoring it";
+            return {};
     }
-    if (st.st_uid != ::getuid()) {
-        warning = "LLM API key file is not owned by the current user; ignoring it";
-        return {};
-    }
-    if (st.st_mode & (S_IRWXG | S_IRWXO)) {
-        warning = "LLM API key file is group- or world-accessible; chmod 600 it";
-        return {};
-    }
-    std::ifstream in(path, std::ios::binary);
-    std::string key((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ' || key.back() == '\t'))
         key.pop_back();
     return key;
@@ -109,7 +141,7 @@ std::string load_or_create_api_token(const std::string& path) {
         return load_api_token(path);
     std::string tok = random_hex(32);
     std::string tmp = path + ".tmp";
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
     if (fd < 0) throw std::runtime_error("cannot create api token file");
     if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
         ::close(fd);

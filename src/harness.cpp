@@ -5,6 +5,7 @@
 #include "api_limits.hpp"
 #include "model_check.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -20,12 +21,18 @@ namespace {
 
 constexpr const char* kPlanAsk =
     "You are the Head of Staff. Plan this task, then stop. Reply with a single JSON "
-    "object and no other text, of the form "
+    "object and no other text. If the task is a question, a short reply, or anything you can "
+    "answer directly without reading or changing files, reply "
+    "{\"direct\":true,\"answer\":\"the complete final answer\"}. Otherwise reply "
     "{\"summary\":\"...\",\"plan\":[{\"id\":\"short-id\",\"role\":\"research|code|write\","
-    "\"prompt\":\"instructions for that sub-agent\"}]}. "
-    "Use at least two steps. Any step that writes, edits, tests, or builds code must use "
-    "role \"code\" (those steps run in the project cwd via the Pi coding harness). "
+    "\"prompt\":\"instructions for that sub-agent\"}]} with as few steps as the task needs. "
+    "Use role \"code\" only for steps that must write, edit, test, or build files (those steps "
+    "run in the project cwd via the Pi coding harness). "
     "Keep prompts short and concrete.\n\nTASK:\n";
+
+constexpr const char* kCodeStepRules =
+    "\n\nOnly create or change files that this step explicitly asks for. Do not add tests, "
+    "scripts, or helper files that were not requested.";
 
 constexpr const char* kSynthAsk =
     "You are the Head of Staff. The sub-agents have finished. Write a concise final "
@@ -45,6 +52,8 @@ struct HarnessState {
     std::string notes;
     bool planned = false;
     bool synthesized = false;
+    bool direct = false;
+    std::string answer;
 };
 
 std::string role_preamble(const std::string& role) {
@@ -96,6 +105,20 @@ std::string extract_json_object(const std::string& text) {
     return {};
 }
 
+void assign_step_ids(std::vector<Step>& steps) {
+    std::vector<std::string> seen;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        std::string base = valid_step_id(steps[i].id) ? steps[i].id : "s" + std::to_string(i + 1);
+        std::string id = base;
+        for (int n = 2; std::find(seen.begin(), seen.end(), id) != seen.end(); ++n) {
+            std::string suffix = "-" + std::to_string(n);
+            id = base.substr(0, 32 - suffix.size()) + suffix;
+        }
+        steps[i].id = id;
+        seen.push_back(id);
+    }
+}
+
 HarnessState default_plan(const std::string& prompt) {
     HarnessState st;
     st.plan.push_back({"research", "research",
@@ -121,6 +144,14 @@ HarnessState parse_plan(const std::string& text, const std::string& fallback_pro
     } catch (...) {
         return st;
     }
+    if (j.at("direct").as_bool(false) && !j.at("answer").as_string().empty()) {
+        HarnessState d;
+        d.planned = true;
+        d.direct = true;
+        d.answer = j.at("answer").as_string();
+        d.notes = "answered directly";
+        return d;
+    }
     const Json& arr = j.at("plan");
     if (!arr.is_array() || arr.size() == 0) return st;
     std::vector<Step> steps;
@@ -131,7 +162,7 @@ HarnessState parse_plan(const std::string& text, const std::string& fallback_pro
         step.role = s.at("role").as_string();
         step.prompt = s.at("prompt").as_string();
         if (step.prompt.empty()) continue;
-        if (step.id.empty()) step.id = "s" + std::to_string(i + 1);
+        if (!valid_step_id(step.id)) step.id = "s" + std::to_string(steps.size() + 1);
         if (step.role.empty()) step.role = "research";
         for (char& c : step.role)
             c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -140,13 +171,7 @@ HarnessState parse_plan(const std::string& text, const std::string& fallback_pro
         steps.push_back(std::move(step));
     }
     if (steps.empty()) return st;
-    bool has_code = false;
-    for (const auto& s : steps)
-        if (s.role == "code") has_code = true;
-    if (!has_code && steps.size() < 2) return st;
-    if (!has_code)
-        steps.push_back(st.plan.back());
-    if (steps.size() == 1) steps.insert(steps.begin(), st.plan.front());
+    assign_step_ids(steps);
     st.plan = std::move(steps);
     st.planned = true;
     const std::string sum = j.at("summary").as_string();
@@ -170,6 +195,10 @@ Json state_to_json(const HarnessState& st) {
     j.set("notes", st.notes);
     j.set("planned", st.planned);
     j.set("synthesized", st.synthesized);
+    if (st.direct) {
+        j.set("direct", true);
+        j.set("answer", st.answer);
+    }
     return j;
 }
 
@@ -180,6 +209,8 @@ HarnessState state_from_json(const Json& j) {
     st.notes = j.at("notes").as_string();
     st.planned = j.at("planned").as_bool(false);
     st.synthesized = j.at("synthesized").as_bool(false);
+    st.direct = j.at("direct").as_bool(false);
+    st.answer = j.at("answer").as_string();
     const Json& arr = j.at("plan");
     if (arr.is_array()) {
         for (std::size_t i = 0; i < arr.size(); ++i) {
@@ -191,6 +222,7 @@ HarnessState state_from_json(const Json& j) {
             if (!step.prompt.empty()) st.plan.push_back(std::move(step));
         }
     }
+    assign_step_ids(st.plan);
     if (st.next < 0) st.next = 0;
     if (st.next > static_cast<int>(st.plan.size())) st.next = static_cast<int>(st.plan.size());
     return st;
@@ -214,7 +246,9 @@ HarnessState load_state(const TaskStore& store, const std::string& id) {
     if (!in) return {};
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     try {
-        return state_from_json(Json::parse(text));
+        HarnessState st = state_from_json(Json::parse(text));
+        if (!st.pi_session.empty() && !valid_pi_session_dir(st.pi_session, id)) st.pi_session.clear();
+        return st;
     } catch (...) {
         return {};
     }
@@ -344,17 +378,20 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
     mark_agent(item, "hos", "active");
     store.save(item);
 
-    wait_unpaused(store, item, g_worker_stop);
-    if (canceled(store, item, g_worker_stop)) {
-        if (item.state != "failed") {
-            item.state = "canceled";
-            item.ended_ms = TaskStore::now_ms();
-            item.updated_ms = item.ended_ms;
-            item.error = "canceled";
-            store.save(item);
+    auto halt = [&](const HarnessState* st) {
+        if (st) write_state(store, id, *st);
+        if (item.state == "failed") return 1;
+        if (item.state == "canceled") {
+            if (item.error.empty()) item.error = "canceled";
+            if (!item.ended_ms) item.ended_ms = TaskStore::now_ms();
+            item.updated_ms = TaskStore::now_ms();
         }
-        return item.state == "failed" ? 1 : 0;
-    }
+        store.save(item);
+        return 0;
+    };
+
+    wait_unpaused(store, item, g_worker_stop);
+    if (canceled(store, item, g_worker_stop)) return halt(nullptr);
 
     ResolvedModel resolved;
     try {
@@ -390,10 +427,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
     try {
         if (!hst.planned) {
             wait_unpaused(store, item, g_worker_stop);
-            if (canceled(store, item, g_worker_stop)) {
-                fail_item(store, item, item.error.empty() ? "canceled" : item.error);
-                return item.state == "failed" ? 1 : 0;
-            }
+            if (canceled(store, item, g_worker_stop)) return halt(nullptr);
             fold("Head of Staff", item.prompt);
             TurnResult plan_turn = hos.run_turn(std::string(kPlanAsk) + item.prompt);
             record_turn_usage(store, item, plan_turn.usage, "hos");
@@ -454,17 +488,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
 
         while (hst.next < static_cast<int>(hst.plan.size())) {
             wait_unpaused(store, item, g_worker_stop);
-            if (canceled(store, item, g_worker_stop)) {
-                if (item.state != "failed") {
-                    item.state = "canceled";
-                    item.ended_ms = TaskStore::now_ms();
-                    item.updated_ms = item.ended_ms;
-                    item.error = "canceled";
-                    store.save(item);
-                    write_state(store, id, hst);
-                }
-                return item.state == "failed" ? 1 : 0;
-            }
+            if (canceled(store, item, g_worker_stop)) return halt(&hst);
             const Step step = hst.plan[static_cast<std::size_t>(hst.next)];
             ensure_agent(step.id, role_name(step.role), step.role);
             mark_agent(item, step.id, "active");
@@ -478,7 +502,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 store.append_event(id, "pi.started", start);
                 PiRunOptions po;
                 po.cwd = cwd;
-                po.prompt = step.prompt;
+                po.prompt = step.prompt + kCodeStepRules;
                 po.session_dir = hst.pi_session.empty()
                                      ? default_pi_session_dir(id, step.id)
                                      : hst.pi_session;
@@ -488,8 +512,18 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     return canceled(store, probe, g_worker_stop);
                 };
                 write_state(store, id, hst);
-                PiRunResult pr = pi(po);
+                PiRunResult pr;
+                {
+                    LlmSlot slot(opts.llm.base_url, po.should_stop);
+                    if (slot.canceled()) {
+                        pr.stopped = true;
+                        pr.error = "canceled";
+                    } else {
+                        pr = pi(po);
+                    }
+                }
                 for (auto& u : pr.usages) record_turn_usage(store, item, u, step.id);
+                bool halted = pr.stopped || canceled(store, item, g_worker_stop);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);
                 Json done = Json::object();
                 done.set("id", step.id);
@@ -500,7 +534,12 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     preview.resize(static_cast<std::size_t>(kEventPayloadMax));
                 done.set("text", preview);
                 store.append_event(id, "pi.done", done);
-                if (!pr.ok && step_result.empty()) {
+                if (halted) {
+                    canceled(store, item, g_worker_stop);
+                    mark_agent(item, step.id, "idle");
+                    return halt(&hst);
+                }
+                if (!pr.ok) {
                     fail_item(store, item, pr.error.empty() ? "pi failed" : pr.error);
                     write_state(store, id, hst);
                     return 1;
@@ -530,17 +569,19 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
 
         if (!hst.synthesized) {
             wait_unpaused(store, item, g_worker_stop);
-            if (canceled(store, item, g_worker_stop)) {
-                write_state(store, id, hst);
-                return item.state == "failed" ? 1 : 0;
+            if (canceled(store, item, g_worker_stop)) return halt(&hst);
+            TurnResult fin;
+            if (hst.direct) {
+                fin.reply = hst.answer;
+            } else {
+                std::string ask = std::string(kSynthAsk) + "Prior notes:\n" + hst.notes;
+                usage_sid = "hos";
+                fin = hos.run_turn(ask);
+                record_turn_usage(store, item, fin.usage, "hos");
+                emit_compactions(store, item, hos, "hos");
+                item.tokens_in += fin.tokens_in;
+                item.tokens_out += fin.tokens_out;
             }
-            std::string ask = std::string(kSynthAsk) + "Prior notes:\n" + hst.notes;
-            usage_sid = "hos";
-            TurnResult fin = hos.run_turn(ask);
-            record_turn_usage(store, item, fin.usage, "hos");
-            emit_compactions(store, item, hos, "hos");
-            item.tokens_in += fin.tokens_in;
-            item.tokens_out += fin.tokens_out;
             item.result = fin.reply;
             if (static_cast<int>(item.result.size()) > kResultMax) {
                 item.result_truncated = true;
@@ -572,6 +613,10 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
         store.append_event(id, "task.state", ts);
         return 0;
     } catch (const LlmError& e) {
+        if (e.code() == "canceled") {
+            canceled(store, item, g_worker_stop);
+            return halt(&hst);
+        }
         record_turn_usage(store, item, e.usage(), usage_sid.empty() ? "hos" : usage_sid);
         fail_item(store, item, e.what());
         write_state(store, id, hst);

@@ -31,6 +31,9 @@ struct ServeSubmit {
 std::string serve_endpoint_path(const std::string& state_dir);
 bool write_serve_endpoint(const std::string& state_dir, const ServeEndpoint& ep);
 void remove_serve_endpoint(const std::string& state_dir, long long pid);
+std::string serve_lock_path(const std::string& state_dir);
+int hold_serve_lock(const std::string& state_dir);
+bool serve_lock_held(const std::string& state_dir);
 std::optional<ServeEndpoint> live_serve_endpoint(const std::string& state_dir);
 ServeSubmit submit_via_serve(const ServeEndpoint& ep, const std::string& token, const std::string& body,
                              const std::string& idempotency_key, HttpTransport& transport);

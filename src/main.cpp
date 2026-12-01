@@ -276,7 +276,10 @@ int run_server(const la::Cli& cli) {
         std::cerr << "{\"error\":\"failed to bind requested address\",\"code\":\"bind_failed\"}\n";
         return 1;
     }
-    {
+    int serve_lock_fd = la::hold_serve_lock(cli.state_dir);
+    if (serve_lock_fd < 0)
+        std::cerr << "[serve] warning: another serve holds this state dir; shell submits will not use this one\n";
+    if (serve_lock_fd >= 0) {
         la::ServeEndpoint ep;
         ep.pid = ::getpid();
         ep.port = server.api_on_separate_listener() ? server.api_port() : wopts.port;
@@ -289,7 +292,7 @@ int run_server(const la::Cli& cli) {
         for (const auto& t : listed.tasks) {
             if (t.state != "running" && t.state != "queued" && t.state != "waiting_approval")
                 continue;
-            if (t.pid > 0 && ::kill(static_cast<pid_t>(t.pid), 0) == 0)
+            if (store->worker_running(t.id))
                 continue;
             std::string err;
             la::spawn_task_worker(spawn_cli, t.id, exe, err);
@@ -308,6 +311,7 @@ int run_server(const la::Cli& cli) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     server.stop();
     la::remove_serve_endpoint(cli.state_dir, ::getpid());
+    if (serve_lock_fd >= 0) ::close(serve_lock_fd);
     std::cout << "[serve] stopped\n";
     return 0;
 }

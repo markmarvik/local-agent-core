@@ -239,7 +239,9 @@ SSE stream) returns `400` `invalid_request`.
 `GET /api/v1/events`
 
 - `Content-Type: text/event-stream`
-- Monotonic `id: <seq>`
+- Monotonic `id: <seq>`, unique across processes: every append takes an
+  exclusive `flock` on `<state-dir>/events.lock` and writes each event line
+  with one `O_APPEND` write
 - Resume with `Last-Event-ID` and/or `?since=<seq>`
 - Event types: `task.created`, `task.state`, `agent.spawned`,
   `agent.message`, `checkpoint`, `compaction`, `approval.requested`,
@@ -294,6 +296,37 @@ Any unmeasured field is `null` (never invented). `ttft_ms` (and therefore
 both rates) is `null` when the call did not stream or the first-token
 boundary was not observed. `total_tokens` is `null` unless the server
 reported it. `error_code` is `null` on success.
+
+## Planning and steps
+
+The Head of Staff first plans. For a question or short reply that needs no
+files, it answers directly (`{"direct":true,"answer":"..."}`): the task
+finishes with that answer and no sub-agent or Pi step runs. Otherwise it
+returns a plan with as few steps as the task needs. Only `code` steps run
+Pi, and each Pi prompt ends with a rule to create or change only the files
+that step asks for.
+
+Step ids must match `[A-Za-z0-9_-]{1,32}`; any other id becomes `s<N>`, and
+duplicates get a `-2`, `-3` suffix. A `pi_session` loaded from
+`harness.json` is used only if it is the expected session directory for
+that task; otherwise it is discarded.
+
+A Pi step that is canceled, or whose worker gets SIGTERM, does not count as
+done: the plan position is saved without advancing, so a resumed worker
+runs that step again. A Pi step that times out or exits with an error
+fails the task. Pi errors are reported as fixed codes (`pi model error`,
+`pi request failed`, `pi timed out`, `pi exited with code N`, ...), never
+the raw upstream message.
+
+Pi runs with the worker's environment minus every `LAC_*` variable (so it
+never sees `LAC_LLM_API_KEY`, `LAC_LLM_API_KEY_FILE` or `LAC_TOKEN_FILE`).
+The Pi binary must be an absolute path (`LAC_PI_BIN`) or a bare name found
+on an absolute `PATH` entry; anything else fails the step.
+
+Each worker holds an exclusive lock on `tasks/<id>/worker.lock` while it
+runs. Cancel sends SIGTERM to the recorded pid only while that lock is
+held, `serve` does not respawn a task whose lock is held, and a second
+worker for the same task exits at once.
 
 Pi coding steps make their own model calls. After each Pi step the worker
 reads the assistant messages that step added to its Pi session files
@@ -354,7 +387,11 @@ semaphore (`flock` on slot files in `LAC_LLM_SLOT_DIR`, default
 `$XDG_RUNTIME_DIR/local-agent-core`, keyed by LLM base URL) before it is
 sent, so queued calls wait locally instead of timing out on the server.
 `LAC_MAX_CONCURRENT_LLM` sets the slot count (default `1`, `0` disables
-the limit). Pi runs in its own process and does not take a slot. The
+the limit). A Pi coding step holds one slot for its whole run, because Pi
+makes its own model calls. Waiting for a slot stops when the task is
+canceled or the worker gets SIGTERM. The slot directory must be a real
+directory owned by the current user with mode 0700, and slot files are
+opened without following symlinks; otherwise the call fails. The
 upstream read timeout defaults to 600000 ms (`--timeout` or
 `LAC_LLM_TIMEOUT_MS`) to cover long time to first token.
 
@@ -398,9 +435,13 @@ Environment (never print secret values):
 The CLI writes the same task store the HTTP API uses and prints compact
 JSON (no token, no non-loopback addresses).
 
-A running `serve` writes `<state-dir>/serve.json` (mode 0600: pid, API
-port and token path, never the token) and removes it on shutdown. `task
-submit` from a shell checks that file first. When that serve is alive, it
+A running `serve` holds an exclusive lock on `<state-dir>/serve.lock` for
+its whole life and writes `<state-dir>/serve.json` (mode 0600: pid, API
+port and token path, never the token), which it removes on shutdown.
+`task submit` from a shell checks that file first. It counts the serve as
+alive only when the file is a regular 0600 file owned by the current user
+(read without following symlinks), the pid answers signal 0, and
+`serve.lock` is held. When that serve is alive, it
 posts the task to `POST /api/v1/tasks` so the worker inherits the serve's
 LLM key and environment. When no serve is up, or the serve does not
 answer, it creates the task locally and the worker resolves the LLM key

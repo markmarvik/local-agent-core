@@ -276,23 +276,46 @@ std::string llm_slot_dir() {
     return "/tmp/local-agent-core-" + std::to_string(::getuid());
 }
 
-LlmSlot::LlmSlot(const std::string& base_url) {
+namespace {
+std::function<bool()> g_slot_stop;
+}
+
+void set_llm_slot_stop(std::function<bool()> fn) { g_slot_stop = std::move(fn); }
+
+bool safe_private_dir(const std::string& dir) {
+    struct stat st {};
+    if (::lstat(dir.c_str(), &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != ::getuid()) return false;
+    if ((st.st_mode & 0777) != 0700 && ::chmod(dir.c_str(), S_IRWXU) != 0) return false;
+    if (::lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || (st.st_mode & 0777) != 0700) return false;
+    return true;
+}
+
+LlmSlot::LlmSlot(const std::string& base_url, std::function<bool()> should_stop) {
     int n = max_concurrent_llm();
     if (n <= 0) return;
     std::string dir = llm_slot_dir();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    ::chmod(dir.c_str(), S_IRWXU);
+    if (!safe_private_dir(dir)) throw LlmError("llm slot directory is not private", "slot_unsafe", LlmUsage{});
     unsigned long long h = 1469598103934665603ULL;
     for (unsigned char c : base_url) {
         h ^= c;
         h *= 1099511628211ULL;
     }
     std::string prefix = dir + "/llm-" + std::to_string(h % 1000000007ULL) + "-";
-    for (;;) {
+    for (int round = 0;; ++round) {
+        if (g_slot_stop && g_slot_stop()) {
+            canceled_ = true;
+            return;
+        }
+        if (should_stop && round % 10 == 0 && should_stop()) {
+            canceled_ = true;
+            return;
+        }
         bool opened_any = false;
         for (int i = 0; i < n; ++i) {
-            int fd = ::open((prefix + std::to_string(i)).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            int fd = ::open((prefix + std::to_string(i)).c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
             if (fd < 0) continue;
             opened_any = true;
             if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
@@ -301,7 +324,7 @@ LlmSlot::LlmSlot(const std::string& base_url) {
             }
             ::close(fd);
         }
-        if (!opened_any) return;
+        if (!opened_any) throw LlmError("llm slot is unavailable", "slot_unsafe", LlmUsage{});
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
@@ -319,6 +342,7 @@ std::string LlmClient::chat(const std::vector<LlmMessage>& messages) {
 
 LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) {
     LlmSlot slot(opts_.base_url);
+    if (slot.canceled()) throw LlmError("canceled", "canceled", LlmUsage{});
     LlmChatResult out;
     out.usage.call_id = make_call_id();
     out.usage.model = opts_.model;

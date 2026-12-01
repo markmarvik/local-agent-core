@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -40,15 +41,20 @@ std::string llm_slot_dir();
 
 class LlmSlot {
 public:
-    explicit LlmSlot(const std::string& base_url);
+    explicit LlmSlot(const std::string& base_url, std::function<bool()> should_stop = {});
     ~LlmSlot();
     LlmSlot(const LlmSlot&) = delete;
     LlmSlot& operator=(const LlmSlot&) = delete;
     bool held() const { return fd_ >= 0; }
+    bool canceled() const { return canceled_; }
 
 private:
     int fd_ = -1;
+    bool canceled_ = false;
 };
+
+void set_llm_slot_stop(std::function<bool()> fn);
+bool safe_private_dir(const std::string& dir);
 Json llm_usage_to_json(const LlmUsage& u);
 LlmUsage llm_usage_from_json(const Json& j);
 

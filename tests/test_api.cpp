@@ -1507,7 +1507,7 @@ static void test_paused_task_holds_next_step() {
     std::thread resumer;
     set_pi_runner_for_test([&](const PiRunOptions& o) {
         TaskStore api(dir);
-        std::string step = o.prompt;
+        std::string step = o.prompt.substr(0, o.prompt.find("\n\n"));
         order.push_back(step);
         if (step == "step a") {
             CHECK(api.set_paused(item.id, true));
@@ -1595,6 +1595,11 @@ static void test_serve_endpoint_submit() {
     struct stat st {};
     CHECK(::stat(serve_endpoint_path(dir).c_str(), &st) == 0);
     CHECK((st.st_mode & 077) == 0);
+    CHECK(!live_serve_endpoint(dir).has_value());
+    int serve_lock = hold_serve_lock(dir);
+    CHECK(serve_lock >= 0);
+    CHECK(hold_serve_lock(dir) < 0);
+    CHECK(serve_lock_held(dir));
     auto live = live_serve_endpoint(dir);
     CHECK(live.has_value());
     CHECK_EQ(live->port, 18555);
@@ -1631,6 +1636,24 @@ static void test_serve_endpoint_submit() {
     CHECK(write_serve_endpoint(dir, dead));
     CHECK(!live_serve_endpoint(dir).has_value());
     ::chmod(serve_endpoint_path(dir).c_str(), 0644);
+    CHECK(!live_serve_endpoint(dir).has_value());
+    if (::getuid() != 0) {
+        ServeEndpoint init = ep;
+        init.pid = 1;
+        CHECK(write_serve_endpoint(dir, init));
+        CHECK(!live_serve_endpoint(dir).has_value());
+    }
+    CHECK(write_serve_endpoint(dir, ep));
+    CHECK(live_serve_endpoint(dir).has_value());
+    std::string real = dir + "/serve-real.json";
+    std::filesystem::rename(serve_endpoint_path(dir), real);
+    std::filesystem::create_symlink(real, serve_endpoint_path(dir));
+    CHECK(!live_serve_endpoint(dir).has_value());
+    std::filesystem::remove(serve_endpoint_path(dir));
+    std::filesystem::rename(real, serve_endpoint_path(dir));
+    CHECK(live_serve_endpoint(dir).has_value());
+    ::close(serve_lock);
+    CHECK(!serve_lock_held(dir));
     CHECK(!live_serve_endpoint(dir).has_value());
     std::filesystem::remove_all(dir);
 }
@@ -1808,6 +1831,369 @@ static void test_stable_prefix() {
     CHECK(hist.size() <= 14);
 }
 
+struct HookTransport : MockTransport {
+    std::function<void(const std::string&)> on;
+    std::optional<UpstreamResponse> request(
+        const std::string& host, int port, const std::string& method, const std::string& path,
+        const std::vector<std::pair<std::string, std::string>>& headers, const std::string& body) override {
+        if (on) on(path);
+        return MockTransport::request(host, port, method, path, headers, body);
+    }
+};
+
+static const char* kPlanAB =
+    R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"plan\",\"plan\":[{\"id\":\"a\",\"role\":\"code\",\"prompt\":\"step a\"},{\"id\":\"b\",\"role\":\"code\",\"prompt\":\"step b\"}]}"}}]})JSON";
+
+static PiRunResult pi_ok(const PiRunOptions& o, const std::string& text) {
+    PiRunResult r;
+    r.ok = true;
+    r.settled = true;
+    r.exit_code = 0;
+    r.text = text;
+    r.session_dir = o.session_dir;
+    return r;
+}
+
+static void test_pi_env_bin_and_errors() {
+    std::string dir = tmpdir();
+    std::string stub = dir + "/pi-stub";
+    {
+        std::ofstream out(stub);
+        out << "#!/bin/sh\nenv > \"$PWD/env.txt\"\n"
+               "echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"errorMessage\":\"upstream said sk-secret-detail at 10.0.0.9\"}}'\n"
+               "exit 0\n";
+    }
+    ::chmod(stub.c_str(), 0700);
+    setenv("LAC_LLM_API_KEY", "sk-test-secret-0123456789", 1);
+    setenv("LAC_LLM_API_KEY_FILE", (dir + "/k").c_str(), 1);
+    setenv("LAC_TOKEN_FILE", (dir + "/t").c_str(), 1);
+    PiRunOptions po;
+    po.cwd = dir;
+    po.prompt = "hi";
+    po.bin = stub;
+    po.session_dir = dir + "/sess";
+    po.timeout_ms = 20000;
+    PiRunResult r = run_pi(po);
+    std::ifstream in(dir + "/env.txt");
+    std::string env((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(!env.empty());
+    CHECK(env.find("PATH=") != std::string::npos);
+    CHECK(env.find("LAC_LLM_API_KEY") == std::string::npos);
+    CHECK(env.find("LAC_TOKEN_FILE") == std::string::npos);
+    CHECK(env.find("sk-test-secret") == std::string::npos);
+    CHECK(!r.ok);
+    CHECK_EQ(r.error, std::string("pi model error"));
+    CHECK(r.error.find("sk-secret") == std::string::npos);
+    unsetenv("LAC_LLM_API_KEY");
+    unsetenv("LAC_LLM_API_KEY_FILE");
+    unsetenv("LAC_TOKEN_FILE");
+
+    std::string err;
+    CHECK(resolve_pi_bin("pi-stub", "", err).empty());
+    CHECK_EQ(err, std::string("pi not found on PATH"));
+    CHECK(resolve_pi_bin("pi-stub", ".:relative", err).empty());
+    CHECK_EQ(resolve_pi_bin("pi-stub", "/nonexistent:" + dir, err), stub);
+    CHECK(resolve_pi_bin("./pi-stub", dir, err).empty());
+    CHECK_EQ(err, std::string("pi binary must be an absolute path"));
+    CHECK(resolve_pi_bin(dir + "/env.txt", "", err).empty());
+    PiRunOptions rel = po;
+    rel.bin = "./pi-stub";
+    PiRunResult rr = run_pi(rel);
+    CHECK(!rr.ok);
+    CHECK_EQ(rr.error, std::string("pi binary must be an absolute path"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_step_ids_are_path_safe() {
+    unset_model_env();
+    CHECK(valid_step_id("a-b_C9"));
+    CHECK(!valid_step_id("../x"));
+    CHECK(!valid_step_id(""));
+    CHECK(!valid_step_id(std::string(33, 'a')));
+    CHECK(valid_step_id(std::string(32, 'a')));
+    std::string tid = "t0123456789abcdef";
+    std::string good = default_pi_session_dir(tid, "a");
+    CHECK(valid_pi_session_dir(good, tid));
+    CHECK(!valid_pi_session_dir(good + "/../../x", tid));
+    CHECK(!valid_pi_session_dir("/tmp/x", tid));
+    CHECK(default_pi_session_dir(tid, "../../etc").find("..") == std::string::npos);
+
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("ids", "p", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    std::vector<std::string> sessions;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        sessions.push_back(o.session_dir);
+        return pi_ok(o, "ok");
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"p\",\"plan\":[{\"id\":\"../../evil\",\"role\":\"code\",\"prompt\":\"one\"},{\"id\":\"x\",\"role\":\"code\",\"prompt\":\"two\"},{\"id\":\"x\",\"role\":\"code\",\"prompt\":\"three\"},{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"role\":\"research\",\"prompt\":\"four\"}]}"}}]})JSON"});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, o, mt), 0);
+    CHECK(!sessions.empty());
+    for (const auto& s : sessions) {
+        CHECK(valid_pi_session_dir(s, item.id));
+        CHECK(s.find("..") == std::string::npos);
+    }
+    std::ifstream in(store.task_dir(item.id) + "/harness.json");
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    Json hj = Json::parse(text);
+    std::set<std::string> ids;
+    for (std::size_t i = 0; i < hj.at("plan").size(); ++i) {
+        std::string sid = hj.at("plan").at(i).at("id").as_string();
+        CHECK(valid_step_id(sid));
+        ids.insert(sid);
+    }
+    CHECK_EQ(ids.size(), hj.at("plan").size());
+    CHECK_EQ(ids.count("x"), static_cast<std::size_t>(1));
+
+    auto item2 = store.create("tampered", "p", "", false, dir + "/work", "");
+    {
+        Json st = Json::parse(text);
+        st.set("next", 0);
+        st.set("synthesized", false);
+        st.set("pi_session", "/tmp/../../home/evil");
+        std::ofstream out(store.task_dir(item2.id) + "/harness.json");
+        out << st.dump();
+    }
+    sessions.clear();
+    auto mt2 = std::make_shared<MockTransport>();
+    CHECK_EQ(run_task_worker(store, item2.id, o, mt2), 0);
+    CHECK(!sessions.empty());
+    for (const auto& s : sessions) CHECK(valid_pi_session_dir(s, item2.id));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_sigterm_during_pi_resumes_step() {
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("term", "p", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    std::vector<std::string> order;
+    bool term_once = true;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        std::string step = o.prompt.substr(0, o.prompt.find("\n\n"));
+        order.push_back(step);
+        if (step == "step a" && term_once) {
+            term_once = false;
+            g_worker_stop = 1;
+            CHECK(o.should_stop && o.should_stop());
+            PiRunResult r;
+            r.stopped = true;
+            r.error = "canceled";
+            r.text = "half done";
+            return r;
+        }
+        return pi_ok(o, "ok " + step);
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, kPlanAB});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    HarnessOptions ho;
+    ho.llm = o;
+    ho.transport = mt;
+    g_worker_stop = 0;
+    CHECK_EQ(run_harness(store, item.id, ho), 0);
+    auto mid = store.load(item.id);
+    CHECK(mid.has_value());
+    CHECK_EQ(mid->state, std::string("running"));
+    {
+        std::ifstream in(store.task_dir(item.id) + "/harness.json");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK_EQ(Json::parse(text).at("next").as_int(), 0LL);
+    }
+    g_worker_stop = 0;
+    auto mt2 = std::make_shared<MockTransport>();
+    CHECK_EQ(run_task_worker(store, item.id, o, mt2), 0);
+    std::vector<std::string> want = {"step a", "step a", "step b"};
+    CHECK(order == want);
+    auto done = store.load(item.id);
+    CHECK_EQ(done->state, std::string("done"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_failed_pi_step_fails_task() {
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("timeout", "p", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    std::vector<std::string> order;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        order.push_back(o.prompt);
+        PiRunResult r;
+        r.error = "pi timed out";
+        r.text = "partial output";
+        r.exit_code = 143;
+        return r;
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, kPlanAB});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, o, mt), 1);
+    CHECK_EQ(order.size(), static_cast<std::size_t>(1));
+    auto done = store.load(item.id);
+    CHECK_EQ(done->state, std::string("failed"));
+    CHECK_EQ(done->error, std::string("pi timed out"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_cancel_during_planning() {
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("plan-cancel", "p", "", false, dir + "/work", "");
+    auto mt = std::make_shared<HookTransport>();
+    mt->on = [&](const std::string& path) {
+        if (path.find("/models") != std::string::npos) {
+            TaskStore api(dir);
+            api.request_cancel(item.id);
+        }
+    };
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, o, mt), 0);
+    auto done = store.load(item.id);
+    CHECK_EQ(done->state, std::string("canceled"));
+    auto page = store.events(item.id, 0, 500);
+    bool failed_event = false;
+    bool error_event = false;
+    for (const auto& ev : page.events) {
+        if (ev.type == "error") error_event = true;
+        if (ev.type == "task.state" && ev.data.at("state").as_string() == "failed") failed_event = true;
+    }
+    CHECK(!failed_event);
+    CHECK(!error_event);
+    std::filesystem::remove_all(dir);
+}
+
+static void test_worker_lock_and_slot_cancel() {
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("lock", "p", "", false);
+    CHECK(!store.worker_running(item.id));
+    int fd = store.acquire_worker_lock(item.id);
+    CHECK(fd >= 0);
+    CHECK(store.acquire_worker_lock(item.id) < 0);
+    CHECK(store.worker_running(item.id));
+    ::close(fd);
+    CHECK(!store.worker_running(item.id));
+
+    pid_t child = ::fork();
+    if (child == 0) {
+        ::sleep(5);
+        _exit(7);
+    }
+    {
+        WorkItem w = *store.load(item.id);
+        w.pid = child;
+        w.state = "running";
+        store.save(w);
+    }
+    CHECK(store.request_cancel(item.id));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    int wst = 0;
+    CHECK_EQ(::waitpid(child, &wst, WNOHANG), 0);
+    ::kill(child, SIGKILL);
+    ::waitpid(child, &wst, 0);
+
+    std::string slots = dir + "/slots";
+    const char* prev = std::getenv("LAC_LLM_SLOT_DIR");
+    std::string prev_s = prev ? prev : "";
+    setenv("LAC_LLM_SLOT_DIR", slots.c_str(), 1);
+    setenv("LAC_MAX_CONCURRENT_LLM", "1", 1);
+    {
+        LlmSlot first("http://x/v1");
+        CHECK(first.held());
+        struct stat st {};
+        CHECK(::lstat(slots.c_str(), &st) == 0);
+        CHECK_EQ(st.st_mode & 0777, static_cast<unsigned>(0700));
+        auto t0 = std::chrono::steady_clock::now();
+        std::atomic<bool> stop{false};
+        std::thread flip([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            stop = true;
+        });
+        LlmSlot second("http://x/v1", [&] { return stop.load(); });
+        flip.join();
+        CHECK(second.canceled());
+        CHECK(!second.held());
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    }
+    std::string linkdir = dir + "/slot-link";
+    std::filesystem::create_symlink(slots, linkdir);
+    setenv("LAC_LLM_SLOT_DIR", linkdir.c_str(), 1);
+    bool threw = false;
+    try {
+        LlmSlot s("http://x/v1");
+    } catch (const LlmError&) {
+        threw = true;
+    }
+    CHECK(threw);
+    if (prev) setenv("LAC_LLM_SLOT_DIR", prev_s.c_str(), 1);
+    else unsetenv("LAC_LLM_SLOT_DIR");
+    unsetenv("LAC_MAX_CONCURRENT_LLM");
+    std::filesystem::remove_all(dir);
+}
+
+static void test_direct_answer_skips_pi() {
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("pong", "Reply with exactly the word: pong", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    int pi_calls = 0;
+    std::vector<std::string> prompts;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        ++pi_calls;
+        prompts.push_back(o.prompt);
+        return pi_ok(o, "ok");
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"direct\":true,\"answer\":\"pong\"}"}}]})JSON"});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, o, mt), 0);
+    CHECK_EQ(pi_calls, 0);
+    CHECK_EQ(mt->calls, 2);
+    auto done = store.load(item.id);
+    CHECK_EQ(done->state, std::string("done"));
+    CHECK_EQ(done->result, std::string("pong"));
+    CHECK_EQ(done->agents.size(), static_cast<std::size_t>(1));
+    CHECK(!std::filesystem::exists(dir + "/work/test_lacplugin.py"));
+
+    auto item2 = store.create("one", "summarize", "", false, dir + "/work", "");
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt2->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"s\",\"plan\":[{\"id\":\"w\",\"role\":\"write\",\"prompt\":\"write it\"}]}"}}]})JSON"});
+    CHECK_EQ(run_task_worker(store, item2.id, o, mt2), 0);
+    CHECK_EQ(pi_calls, 0);
+    CHECK_EQ(store.load(item2.id)->state, std::string("done"));
+
+    auto item3 = store.create("code", "make a file", "", false, dir + "/work", "");
+    auto mt3 = std::make_shared<MockTransport>();
+    mt3->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt3->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"s\",\"plan\":[{\"id\":\"c\",\"role\":\"code\",\"prompt\":\"write hello.txt\"}]}"}}]})JSON"});
+    CHECK_EQ(run_task_worker(store, item3.id, o, mt3), 0);
+    CHECK_EQ(pi_calls, 1);
+    CHECK(prompts.size() == 1 && prompts[0].rfind("write hello.txt", 0) == 0);
+    CHECK(prompts.size() == 1 && prompts[0].find("Only create or change files that this step explicitly asks for") != std::string::npos);
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
 static void test_event_seq_multiprocess() {
     std::string dir = tmpdir();
     std::string id;
@@ -1890,6 +2276,13 @@ int main() {
     test_pi_session_usage();
     test_llm_semaphore();
     test_stable_prefix();
+    test_pi_env_bin_and_errors();
+    test_step_ids_are_path_safe();
+    test_sigterm_during_pi_resumes_step();
+    test_failed_pi_step_fails_task();
+    test_cancel_during_planning();
+    test_worker_lock_and_slot_cancel();
+    test_direct_answer_skips_pi();
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;

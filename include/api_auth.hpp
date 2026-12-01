@@ -10,6 +10,9 @@ namespace la {
 
 bool token_equals(std::string_view a, std::string_view b);
 
+enum class PrivateRead { ok, missing, unsafe, error };
+PrivateRead read_private_file(const std::string& path, std::string& out);
+
 std::string load_api_token(const std::string& path);
 std::string load_or_create_api_token(const std::string& path);
 

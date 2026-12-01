@@ -444,14 +444,15 @@ void WebServer::stop() {
 }
 
 void WebServer::accept_loop(int fd, bool listener_is_loopback) {
-    try {
-        while (running_) {
+    while (running_) {
+        int cfd = -1;
+        try {
             sockaddr_storage peer{};
             socklen_t len = sizeof(peer);
 #if defined(__linux__)
-            int cfd = ::accept4(fd, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
+            cfd = ::accept4(fd, reinterpret_cast<sockaddr*>(&peer), &len, SOCK_CLOEXEC);
 #else
-            int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &len);
+            cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &len);
             if (cfd >= 0) {
                 int cfl = ::fcntl(cfd, F_GETFD);
                 if (cfl >= 0) ::fcntl(cfd, F_SETFD, cfl | FD_CLOEXEC);
@@ -468,8 +469,9 @@ void WebServer::accept_loop(int fd, bool listener_is_loopback) {
                     ::close(cfd);
                 }
             }).detach();
+        } catch (...) {
+            if (cfd >= 0) ::close(cfd);
         }
-    } catch (...) {
     }
 }
 

@@ -123,6 +123,8 @@ public:
 
     void write_transcript(const std::string& id, const Json& transcript);
     bool request_cancel(const std::string& id);
+    int acquire_worker_lock(const std::string& id) const;
+    bool worker_running(const std::string& id) const;
     bool set_paused(const std::string& id, bool paused);
     bool apply_approval(const std::string& id, const std::string& approval_id, bool approve, std::string& err_code);
 

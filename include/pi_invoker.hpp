@@ -23,6 +23,7 @@ struct PiRunResult {
     bool settled = false;
     bool aborted = false;
     bool ok = false;
+    bool stopped = false;
     std::string text;
     std::string error;
     std::string session_dir;
@@ -35,6 +36,10 @@ std::string default_pi_bin();
 std::string default_pi_thinking();
 int default_pi_timeout_ms();
 std::string default_pi_session_dir(const std::string& task_id, const std::string& step_id);
+bool valid_step_id(const std::string& id);
+bool valid_pi_session_dir(const std::string& dir, const std::string& task_id);
+std::string resolve_pi_bin(const std::string& bin, const std::string& path, std::string& err);
+std::vector<std::string> pi_child_env(const std::string& path);
 
 PiRunResult run_pi(const PiRunOptions& opts);
 

@@ -768,6 +768,26 @@ void TaskStore::write_transcript(const std::string& id, const Json& transcript) 
     write_json_file(task_dir(id) + "/transcript.json", transcript);
 }
 
+int TaskStore::acquire_worker_lock(const std::string& id) const {
+    if (!valid_id(id)) return -1;
+    int fd = ::open((task_dir(id) + "/worker.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+bool TaskStore::worker_running(const std::string& id) const {
+    if (!valid_id(id)) return false;
+    int fd = ::open((task_dir(id) + "/worker.lock").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    bool held = ::flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    ::close(fd);
+    return held;
+}
+
 bool TaskStore::request_cancel(const std::string& id) {
     long long pid = 0;
     bool ok = update_control(id, [&](WorkItem& item) {
@@ -783,7 +803,7 @@ bool TaskStore::request_cancel(const std::string& id) {
     Json data = Json::object();
     data.set("state", "canceled");
     append_event(id, "task.state", data);
-    if (pid > 0) ::kill(static_cast<pid_t>(pid), SIGTERM);
+    if (pid > 0 && pid != ::getpid() && worker_running(id)) ::kill(static_cast<pid_t>(pid), SIGTERM);
     return true;
 }
 
