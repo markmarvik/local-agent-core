@@ -295,6 +295,27 @@ both rates) is `null` when the call did not stream or the first-token
 boundary was not observed. `total_tokens` is `null` unless the server
 reported it. `error_code` is `null` on success.
 
+Pi coding steps make their own model calls. After each Pi step the worker
+reads the assistant messages that step added to its Pi session files
+(`<session-dir>/*.jsonl`, entries with `timestamp` at or after the step's
+start) and emits one `llm.usage` per Pi model call, with `subagent_id`
+set to the plan step id and `session_id` set to the Pi session id.
+Mapping from Pi's `message.usage`:
+
+- `prompt_tokens` = `input + cacheRead + cacheWrite` (Pi splits the
+  server's prompt tokens by cache state)
+- `completion_tokens` = `output`, `total_tokens` = `totalTokens`
+- `duration_ms` = `durationMs` when present
+- `finish_reason` = `rawStopReason`, else `stopReason`
+- `model` = `responseModel`, else `model`; `call_id` = `pi-<responseId>`
+  when present
+
+Pi does not record time to first token, so `ttft_ms`, `prompt_tok_s` and
+`gen_tok_s` are always `null` for Pi calls. A Pi call that ended with
+`stopReason` `error` or `aborted` has `error_code` `pi_error` or
+`pi_aborted` and `null` token fields, because Pi reports zeros there
+rather than server counts. Pi's error text is never copied.
+
 
 Example stream frame:
 
@@ -314,10 +335,28 @@ newer, or when its `id` is listed in `LAC_MODEL` / `LAC_MODEL_ALLOWLIST`
 (the built-in allowlist includes `hyperqwen`). Auto-pick prefers the
 `hyperqwen` alias when it is served and acceptable.
 
-The context window defaults to `60000` (ops cap) even if `/v1/models`
-reports a larger `max_model_len`. `LAC_CONTEXT_LEN` overrides that
-default. Compaction triggers at about 70% of the window minus a reply
-reserve (~4096 tokens).
+The context window is `max_model_len` from `/v1/models` when the server
+reports it, otherwise `163840`. `LAC_CONTEXT_LEN` sets the window when the
+server reports nothing and caps it when the server reports more.
+Compaction triggers at about 70% of the window minus a reply reserve
+(~4096 tokens).
+
+Prompts are cache-friendly for vLLM prefix caching. Every agent's first
+message is one byte-stable system prompt: the shared Head of Staff prompt
+followed by a fixed role preamble for that agent's role. No timestamps,
+ids or state go into it, and no tool schema is sent. Changing content
+comes only after it, in later messages. Compaction always keeps that
+first message unchanged and drops only older middle turns.
+
+Model calls are serialized on the client side because the server runs
+with `max_num_seqs 1`. Each call takes one slot of a cross-process
+semaphore (`flock` on slot files in `LAC_LLM_SLOT_DIR`, default
+`$XDG_RUNTIME_DIR/local-agent-core`, keyed by LLM base URL) before it is
+sent, so queued calls wait locally instead of timing out on the server.
+`LAC_MAX_CONCURRENT_LLM` sets the slot count (default `1`, `0` disables
+the limit). Pi runs in its own process and does not take a slot. The
+upstream read timeout defaults to 600000 ms (`--timeout` or
+`LAC_LLM_TIMEOUT_MS`) to cover long time to first token.
 
 `--bind ::1` is treated as loopback, same as `127.0.0.1`. On a
 non-loopback `--web` listener, `GET /api/state`, `GET /api/events`, and
@@ -333,9 +372,16 @@ after a worker or serve restart continues from the last checkpoint.
 Environment (never print secret values):
 
 - `LAC_LLM_API_KEY` — bearer token for the LLM server
+- `LAC_LLM_API_KEY_FILE` — file holding that token (default
+  `~/.config/local-agent-core/llm-api-key`). It must be a regular file
+  owned by the user with mode 0600 or it is ignored with a warning. The
+  order is `--api-key`, then `LAC_LLM_API_KEY`, then the file.
+- `LAC_LLM_TIMEOUT_MS` — upstream read timeout (default 600000)
+- `LAC_MAX_CONCURRENT_LLM` — concurrent model calls (default 1)
+- `LAC_LLM_SLOT_DIR` — semaphore slot directory
 - `LAC_MODEL` — preferred model id
 - `LAC_MODEL_ALLOWLIST` — extra comma-separated accepted ids
-- `LAC_CONTEXT_LEN` — override context window
+- `LAC_CONTEXT_LEN` — context window when the server reports none, cap otherwise
 - `LAC_COMPACT_AT` — override compaction threshold (tokens)
 
 ## CLI (same store)
@@ -351,3 +397,11 @@ Environment (never print secret values):
 
 The CLI writes the same task store the HTTP API uses and prints compact
 JSON (no token, no non-loopback addresses).
+
+A running `serve` writes `<state-dir>/serve.json` (mode 0600: pid, API
+port and token path, never the token) and removes it on shutdown. `task
+submit` from a shell checks that file first. When that serve is alive, it
+posts the task to `POST /api/v1/tasks` so the worker inherits the serve's
+LLM key and environment. When no serve is up, or the serve does not
+answer, it creates the task locally and the worker resolves the LLM key
+from `--api-key`, `LAC_LLM_API_KEY` or the key file.

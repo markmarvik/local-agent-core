@@ -78,11 +78,9 @@ la::LlmClient::Options llm_opts_from_cli(const la::Cli& cli) {
         const char* env = std::getenv("LAC_MODEL");
         if (env) o.model = env;
     }
-    o.api_key = cli.api_key;
-    if (o.api_key.empty()) {
-        const char* env = std::getenv("LAC_LLM_API_KEY");
-        if (env) o.api_key = env;
-    }
+    std::string key_warning;
+    o.api_key = la::resolve_llm_api_key(cli.api_key, key_warning);
+    if (!key_warning.empty()) std::cerr << "[llm] warning: " << key_warning << "\n";
     o.timeout_ms = cli.timeout_ms;
     return o;
 }
@@ -135,6 +133,31 @@ int cmd_submit(const la::Cli& cli) {
         }
         if (kind == la::TaskStore::Idempotency::Conflict)
             return fail_json(1, "Idempotency-Key reused with a different body", "idempotency_conflict");
+    }
+
+    if (auto ep = la::live_serve_endpoint(cli.state_dir)) {
+        std::string token;
+        bool token_ok = true;
+        try {
+            token = la::load_api_token(ep->token_path);
+        } catch (const std::exception& e) {
+            token_ok = false;
+            std::cerr << "[submit] warning: a serve is running but its API token is unusable ("
+                      << e.what() << "); submitting locally\n";
+        }
+        if (token_ok) {
+            la::SocketTransport t(10000);
+            auto r = la::submit_via_serve(*ep, token, body, cli.idempotency_key, t);
+            if (r.reached) {
+                if (r.status >= 200 && r.status < 300) {
+                    std::cout << r.body << "\n";
+                    return 0;
+                }
+                std::cerr << r.body << "\n";
+                return 1;
+            }
+            std::cerr << "[submit] warning: serve did not answer; submitting locally\n";
+        }
     }
 
     auto item = store.create(cli.title, prompt, "", cli.require_approval, cli.cwd, cli.project);
@@ -254,6 +277,14 @@ int run_server(const la::Cli& cli) {
         return 1;
     }
     {
+        la::ServeEndpoint ep;
+        ep.pid = ::getpid();
+        ep.port = server.api_on_separate_listener() ? server.api_port() : wopts.port;
+        ep.token_path = std::filesystem::absolute(token_path).string();
+        if (!la::write_serve_endpoint(cli.state_dir, ep))
+            std::cerr << "[serve] warning: cannot write serve.json; shell submits will run locally\n";
+    }
+    {
         auto listed = store->list(100, "");
         for (const auto& t : listed.tasks) {
             if (t.state != "running" && t.state != "queued" && t.state != "waiting_approval")
@@ -276,6 +307,7 @@ int run_server(const la::Cli& cli) {
     while (!g_stop)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     server.stop();
+    la::remove_serve_endpoint(cli.state_dir, ::getpid());
     std::cout << "[serve] stopped\n";
     return 0;
 }

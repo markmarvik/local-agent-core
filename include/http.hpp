@@ -61,7 +61,7 @@ public:
 // Real implementation over POSIX sockets with a hard timeout.
 class SocketTransport : public HttpTransport {
 public:
-    explicit SocketTransport(int timeout_ms = 30000) : timeout_ms_(timeout_ms) {}
+    explicit SocketTransport(int timeout_ms = 600000) : timeout_ms_(timeout_ms) {}
 
     std::optional<UpstreamResponse> request(
         const std::string& host, int port, const std::string& method,

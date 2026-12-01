@@ -18,6 +18,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <algorithm>
 #include <thread>
 #include <vector>
 
@@ -117,6 +118,78 @@ std::string default_pi_session_dir(const std::string& task_id, const std::string
     return root + "/lac-" + task_id + "-" + step_id;
 }
 
+std::vector<LlmUsage> read_pi_session_usage(const std::string& session_dir, long long since_ms) {
+    std::vector<std::pair<long long, LlmUsage>> found;
+    std::error_code ec;
+    if (session_dir.empty() || !std::filesystem::is_directory(session_dir, ec)) return {};
+    for (const auto& ent : std::filesystem::directory_iterator(session_dir, ec)) {
+        if (!ent.is_regular_file() || ent.path().extension() != ".jsonl") continue;
+        std::ifstream in(ent.path());
+        std::string line;
+        std::string sid;
+        long long idx = 0;
+        while (std::getline(in, line)) {
+            Json e;
+            try {
+                e = Json::parse(line);
+            } catch (...) {
+                continue;
+            }
+            if (!e.is_object()) continue;
+            const Json& type = e.at("type");
+            if (type.is_string() && type.as_string() == "session" && e.at("id").is_string()) {
+                sid = e.at("id").as_string();
+                continue;
+            }
+            if (!type.is_string() || type.as_string() != "message") continue;
+            const Json& m = e.at("message");
+            if (!m.is_object() || !m.at("role").is_string() || m.at("role").as_string() != "assistant") continue;
+            ++idx;
+            long long ts = m.at("timestamp").is_number() ? m.at("timestamp").as_int() : 0;
+            if (ts < since_ms) continue;
+            LlmUsage u;
+            if (m.at("responseId").is_string() && !m.at("responseId").as_string().empty())
+                u.call_id = "pi-" + m.at("responseId").as_string();
+            else
+                u.call_id = "pi-" + (sid.empty() ? std::string("session") : sid) + "-" + std::to_string(idx);
+            if (!sid.empty()) u.session_id = sid;
+            if (m.at("responseModel").is_string() && !m.at("responseModel").as_string().empty())
+                u.model = m.at("responseModel").as_string();
+            else if (m.at("model").is_string())
+                u.model = m.at("model").as_string();
+            std::string stop = m.at("stopReason").is_string() ? m.at("stopReason").as_string() : "";
+            if (m.at("rawStopReason").is_string())
+                u.finish_reason = m.at("rawStopReason").as_string();
+            else if (!stop.empty())
+                u.finish_reason = stop;
+            if (m.at("durationMs").is_number()) u.duration_ms = m.at("durationMs").as_int();
+            if (stop == "error" || stop == "aborted") {
+                u.error_code = stop == "error" ? "pi_error" : "pi_aborted";
+                u.finish_reason.reset();
+            } else {
+                const Json& us = m.at("usage");
+                if (us.is_object()) {
+                    if (us.at("input").is_number()) {
+                        long long p = us.at("input").as_int();
+                        if (us.at("cacheRead").is_number()) p += us.at("cacheRead").as_int();
+                        if (us.at("cacheWrite").is_number()) p += us.at("cacheWrite").as_int();
+                        u.prompt_tokens = p;
+                    }
+                    if (us.at("output").is_number()) u.completion_tokens = us.at("output").as_int();
+                    if (us.at("totalTokens").is_number()) u.total_tokens = us.at("totalTokens").as_int();
+                }
+            }
+            found.push_back({ts, std::move(u)});
+        }
+    }
+    std::stable_sort(found.begin(), found.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<LlmUsage> out;
+    out.reserve(found.size());
+    for (auto& f : found) out.push_back(std::move(f.second));
+    return out;
+}
+
 PiRunResult run_pi(const PiRunOptions& opts) {
     {
         std::lock_guard<std::mutex> lock(g_test_mu);
@@ -154,6 +227,9 @@ PiRunResult run_pi(const PiRunOptions& opts) {
         "--continue", "--", opts.prompt,
     };
 
+    long long wall_start_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
     int fds[2];
     if (::pipe(fds) != 0) {
         out.error = "failed to create pipe for pi";
@@ -275,6 +351,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
 
     if (WIFEXITED(status)) out.exit_code = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) out.exit_code = 128 + WTERMSIG(status);
+    out.usages = read_pi_session_usage(out.session_dir, wall_start_ms);
     if (stopped) out.error = "canceled";
     else if (timed_out) out.error = out.error.empty() ? "pi timed out" : out.error;
     if (text.empty()) text = buf;

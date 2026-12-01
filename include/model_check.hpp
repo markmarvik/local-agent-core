@@ -19,7 +19,7 @@ struct ModelRecord {
 
 struct ResolvedModel {
     std::string id;
-    long long max_model_len = 60000;
+    long long max_model_len = 163840;
 };
 
 bool is_qwen_3_8_or_newer(std::string_view text);
@@ -37,6 +37,7 @@ ResolvedModel pick_resolved_model(const std::vector<ModelRecord>& records, const
 std::string resolve_model(HttpTransport& transport, const LlmClient::Options& opts);
 ResolvedModel resolve_model_info(HttpTransport& transport, const LlmClient::Options& opts);
 
+inline constexpr long long kDefaultContextTokens = 163840;
 long long default_context_tokens(long long reported_max_model_len);
 long long compact_threshold(long long context_tokens, long long compact_at = 0, long long reply_reserve = 4096);
 

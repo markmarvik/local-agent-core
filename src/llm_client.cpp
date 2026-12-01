@@ -1,6 +1,14 @@
 #include "llm_client.hpp"
 
 #include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <thread>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <cstdint>
 #include <fstream>
 #include <string>
@@ -251,11 +259,66 @@ LlmUsage llm_usage_from_json(const Json& j) {
     return u;
 }
 
+int max_concurrent_llm() {
+    if (const char* env = std::getenv("LAC_MAX_CONCURRENT_LLM")) {
+        try {
+            int n = std::stoi(env);
+            if (n >= 0) return n;
+        } catch (...) {
+        }
+    }
+    return 1;
+}
+
+std::string llm_slot_dir() {
+    if (const char* env = std::getenv("LAC_LLM_SLOT_DIR"); env && *env) return env;
+    if (const char* rt = std::getenv("XDG_RUNTIME_DIR"); rt && *rt) return std::string(rt) + "/local-agent-core";
+    return "/tmp/local-agent-core-" + std::to_string(::getuid());
+}
+
+LlmSlot::LlmSlot(const std::string& base_url) {
+    int n = max_concurrent_llm();
+    if (n <= 0) return;
+    std::string dir = llm_slot_dir();
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    ::chmod(dir.c_str(), S_IRWXU);
+    unsigned long long h = 1469598103934665603ULL;
+    for (unsigned char c : base_url) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    std::string prefix = dir + "/llm-" + std::to_string(h % 1000000007ULL) + "-";
+    for (;;) {
+        bool opened_any = false;
+        for (int i = 0; i < n; ++i) {
+            int fd = ::open((prefix + std::to_string(i)).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (fd < 0) continue;
+            opened_any = true;
+            if (::flock(fd, LOCK_EX | LOCK_NB) == 0) {
+                fd_ = fd;
+                return;
+            }
+            ::close(fd);
+        }
+        if (!opened_any) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+LlmSlot::~LlmSlot() {
+    if (fd_ >= 0) {
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
+    }
+}
+
 std::string LlmClient::chat(const std::vector<LlmMessage>& messages) {
     return chat_detailed(messages).content;
 }
 
 LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) {
+    LlmSlot slot(opts_.base_url);
     LlmChatResult out;
     out.usage.call_id = make_call_id();
     out.usage.model = opts_.model;

@@ -13,7 +13,7 @@ struct HarnessOptions {
     LlmClient::Options llm;
     std::shared_ptr<HttpTransport> transport;
     PiRunner pi;
-    long long context_tokens = 60000;
+    long long context_tokens = 0;
 };
 
 int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts);

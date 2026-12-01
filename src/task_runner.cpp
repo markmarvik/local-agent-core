@@ -2,7 +2,10 @@
 
 #include "harness.hpp"
 
+#include <cerrno>
 #include <csignal>
+#include <filesystem>
+#include <fstream>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -10,8 +13,86 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "json.hpp"
 
 namespace la {
+
+std::string serve_endpoint_path(const std::string& state_dir) { return state_dir + "/serve.json"; }
+
+bool write_serve_endpoint(const std::string& state_dir, const ServeEndpoint& ep) {
+    std::error_code ec;
+    std::filesystem::create_directories(state_dir, ec);
+    Json j = Json::object();
+    j.set("pid", ep.pid);
+    j.set("port", static_cast<long long>(ep.port));
+    j.set("token_path", ep.token_path);
+    std::string body = j.dump();
+    std::string path = serve_endpoint_path(state_dir);
+    std::string tmp = path + ".tmp." + std::to_string(::getpid());
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) return false;
+    bool ok = ::fchmod(fd, S_IRUSR | S_IWUSR) == 0 &&
+              ::write(fd, body.data(), body.size()) == static_cast<ssize_t>(body.size());
+    ::close(fd);
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    return !ec;
+}
+
+void remove_serve_endpoint(const std::string& state_dir, long long pid) {
+    std::string path = serve_endpoint_path(state_dir);
+    std::ifstream in(path);
+    if (!in) return;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    try {
+        Json j = Json::parse(text);
+        if (j.at("pid").as_int() != pid) return;
+    } catch (...) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+std::optional<ServeEndpoint> live_serve_endpoint(const std::string& state_dir) {
+    std::string path = serve_endpoint_path(state_dir);
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
+    if (st.st_uid != ::getuid() || (st.st_mode & (S_IRWXG | S_IRWXO))) return std::nullopt;
+    std::ifstream in(path);
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    ServeEndpoint ep;
+    try {
+        Json j = Json::parse(text);
+        ep.pid = j.at("pid").as_int();
+        ep.port = static_cast<int>(j.at("port").as_int());
+        ep.token_path = j.at("token_path").as_string();
+    } catch (...) {
+        return std::nullopt;
+    }
+    if (ep.pid <= 0 || ep.port <= 0 || ep.port > 65535 || ep.token_path.empty()) return std::nullopt;
+    if (::kill(static_cast<pid_t>(ep.pid), 0) != 0 && errno != EPERM) return std::nullopt;
+    return ep;
+}
+
+ServeSubmit submit_via_serve(const ServeEndpoint& ep, const std::string& token, const std::string& body,
+                             const std::string& idempotency_key, HttpTransport& transport) {
+    ServeSubmit out;
+    std::vector<std::pair<std::string, std::string>> headers = {
+        {"Authorization", "Bearer " + token},
+        {"Content-Type", "application/json"},
+    };
+    if (!idempotency_key.empty()) headers.push_back({"Idempotency-Key", idempotency_key});
+    auto r = transport.request("127.0.0.1", ep.port, "POST", "/api/v1/tasks", headers, body);
+    if (!r) return out;
+    out.reached = true;
+    out.status = r->status;
+    out.body = r->body;
+    return out;
+}
 
 volatile std::sig_atomic_t g_worker_stop = 0;
 

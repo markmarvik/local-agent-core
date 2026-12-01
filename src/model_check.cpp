@@ -1,5 +1,7 @@
 #include "model_check.hpp"
 
+#include <algorithm>
+
 #include <cctype>
 #include <cstdlib>
 #include <sstream>
@@ -228,15 +230,15 @@ ResolvedModel pick_resolved_model(const std::vector<ModelRecord>& records, const
 }
 
 long long default_context_tokens(long long reported_max_model_len) {
-    (void)reported_max_model_len;
+    long long base = reported_max_model_len >= 1024 ? reported_max_model_len : kDefaultContextTokens;
     if (const char* env = std::getenv("LAC_CONTEXT_LEN")) {
         try {
             long long n = std::stoll(env);
-            if (n >= 1024) return n;
+            if (n >= 1024) return reported_max_model_len >= 1024 ? std::min(n, reported_max_model_len) : n;
         } catch (...) {
         }
     }
-    return 60000;
+    return base;
 }
 
 long long compact_threshold(long long context_tokens, long long compact_at, long long reply_reserve) {

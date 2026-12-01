@@ -2,6 +2,9 @@
 
 #include <functional>
 #include <string>
+#include <vector>
+
+#include "llm_client.hpp"
 
 namespace la {
 
@@ -23,7 +26,10 @@ struct PiRunResult {
     std::string text;
     std::string error;
     std::string session_dir;
+    std::vector<LlmUsage> usages;
 };
+
+std::vector<LlmUsage> read_pi_session_usage(const std::string& session_dir, long long since_ms);
 
 std::string default_pi_bin();
 std::string default_pi_thinking();

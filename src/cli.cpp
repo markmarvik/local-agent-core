@@ -1,4 +1,6 @@
 #include "cli.hpp"
+
+#include <cstdlib>
 #include "web_server.hpp"
 
 #include <unistd.h>
@@ -33,7 +35,7 @@ std::string usage_text() {
         "  --llm-url URL      vLLM base URL (default http://127.0.0.1:18020/v1)\n"
         "  --model NAME       override model (must still be Qwen 3.8 or newer)\n"
         "  --api-key KEY      bearer key for the vLLM server (optional)\n"
-        "  --timeout MS       upstream timeout in ms (default 30000)\n"
+        "  --timeout MS       upstream read timeout in ms (default 600000, or LAC_LLM_TIMEOUT_MS)\n"
         "  --index PATH       serve an external dashboard file\n"
         "  --title TEXT       task title (submit)\n"
         "  --cwd PATH         working directory for the task\n"
@@ -82,6 +84,7 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
         else if (a == "--timeout") {
             try {
                 cli.timeout_ms = std::stoi(next("--timeout"));
+                cli.timeout_set = true;
             } catch (...) {
                 return fail("invalid --timeout");
             }
@@ -133,6 +136,15 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
     }
     if (cli.local_only) cli.bind = "127.0.0.1";
     if (cli.state_dir.empty()) cli.state_dir = default_state_dir();
+    if (!cli.timeout_set) {
+        if (const char* env = std::getenv("LAC_LLM_TIMEOUT_MS")) {
+            try {
+                int n = std::stoi(env);
+                if (n >= 1000) cli.timeout_ms = n;
+            } catch (...) {
+            }
+        }
+    }
     if (cli.mode == Cli::Mode::Task && cli.task == Cli::TaskCmd::None && !cli.help)
         return fail("missing task command");
     if (cli.mode == Cli::Mode::Task && cli.task_id.empty() &&

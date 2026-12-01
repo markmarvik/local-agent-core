@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <mutex>
 #include <chrono>
 #include <optional>
@@ -133,6 +135,7 @@ private:
     EventPage read_events_file(const std::string& path, const std::string& task_filter, long long since, int limit) const;
     Json truncate_data(Json data, bool& truncated) const;
     void prune_idempotency() const;
+    bool update_control(const std::string& id, const std::function<bool(WorkItem&)>& fn);
 
     std::string root_;
     mutable std::recursive_mutex mu_;

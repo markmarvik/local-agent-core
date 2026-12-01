@@ -63,16 +63,18 @@ fields), so aliases such as `hyperqwen` are accepted when the served root
 or metadata identifies a Qwen 3.8+ model. If metadata is insufficient,
 `LAC_MODEL` / `LAC_MODEL_ALLOWLIST` (comma-separated, plus a built-in
 `hyperqwen` entry) is the fallback. Context length is `max_model_len`
-is capped at `60000` by default because that is the ops limit, even when
-`/v1/models` reports a larger `max_model_len` (override with
-`LAC_CONTEXT_LEN`). Compaction runs at about 70% of that window, minus
+from `/v1/models` when reported, else `163840` (`LAC_CONTEXT_LEN` sets
+or caps it). Compaction runs at about 70% of that window, minus
 room for the reply (`LAC_COMPACT_AT` overrides the threshold). Coding
 steps are delegated to the same Pi invocation the companion job queue
 uses (`LAC_PI_BIN`, `LAC_PI_THINKING`, `LAC_PI_TIMEOUT`). If
 HyperQwen is down, submit still returns an id and the worker fails fast
 with a JSON `error` on status/result (non-zero exit on the worker only).
-This process does not start or configure HyperQwen. Set `LAC_LLM_API_KEY`
-when the server requires a bearer token; never print the key.
+This process does not start or configure HyperQwen. When the server
+requires a bearer token, set `LAC_LLM_API_KEY` or put it in a 0600 file at
+`~/.config/local-agent-core/llm-api-key` (or `LAC_LLM_API_KEY_FILE`); never
+print the key. Model calls are serialized (`LAC_MAX_CONCURRENT_LLM`,
+default 1) with a 600000 ms read timeout.
 
 The versioned API (`docs/plugin-api.md`) listens on `127.0.0.1:18090` and
 requires a bearer token from `~/.local/share/local-agent-core/api-token`

@@ -1,4 +1,5 @@
 #include "api_auth.hpp"
+#include <cstdlib>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -56,6 +57,47 @@ std::string load_api_token(const std::string& path) {
     if (tok.size() < 16)
         throw std::runtime_error("API token file is invalid");
     return tok;
+}
+
+std::string llm_key_path_from_env() {
+    const char* p = std::getenv("LAC_LLM_API_KEY_FILE");
+    if (p && *p) return p;
+    const char* xdg = std::getenv("XDG_CONFIG_HOME");
+    std::string base;
+    if (xdg && *xdg) {
+        base = xdg;
+    } else {
+        const char* home = std::getenv("HOME");
+        base = std::string(home && *home ? home : ".") + "/.config";
+    }
+    return base + "/local-agent-core/llm-api-key";
+}
+
+std::string resolve_llm_api_key(const std::string& explicit_key, std::string& warning) {
+    warning.clear();
+    if (!explicit_key.empty()) return explicit_key;
+    const char* env = std::getenv("LAC_LLM_API_KEY");
+    if (env && *env) return env;
+    std::string path = llm_key_path_from_env();
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) return {};
+    if (!S_ISREG(st.st_mode)) {
+        warning = "LLM API key file is not a regular file; ignoring it";
+        return {};
+    }
+    if (st.st_uid != ::getuid()) {
+        warning = "LLM API key file is not owned by the current user; ignoring it";
+        return {};
+    }
+    if (st.st_mode & (S_IRWXG | S_IRWXO)) {
+        warning = "LLM API key file is group- or world-accessible; chmod 600 it";
+        return {};
+    }
+    std::ifstream in(path, std::ios::binary);
+    std::string key((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!key.empty() && (key.back() == '\n' || key.back() == '\r' || key.back() == ' ' || key.back() == '\t'))
+        key.pop_back();
+    return key;
 }
 
 std::string load_or_create_api_token(const std::string& path) {

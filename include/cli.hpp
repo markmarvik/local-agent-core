@@ -27,7 +27,8 @@ struct Cli {
     std::string llm_url = "http://127.0.0.1:18020/v1";
     std::string model;
     std::string api_key;
-    int timeout_ms = 30000;
+    int timeout_ms = 600000;
+    bool timeout_set = false;
     std::string index_path;
     bool help = false;
     bool require_approval = false;

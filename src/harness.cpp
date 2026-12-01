@@ -47,6 +47,16 @@ struct HarnessState {
     bool synthesized = false;
 };
 
+std::string role_preamble(const std::string& role) {
+    if (role == "code")
+        return "Role: Coder. Make the smallest correct change, run the tests, and report what changed.";
+    if (role == "write")
+        return "Role: Writer. Write plain, concise prose for the stated reader.";
+    if (role == "research")
+        return "Role: Researcher. Read before concluding, cite the files or sources you used, and do not modify anything.";
+    return "Role: Sub-agent. Do the assigned step and report the result.";
+}
+
 std::string role_name(const std::string& role) {
     if (role == "code") return "Coder";
     if (role == "write") return "Writer";
@@ -361,6 +371,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
     auto llm = std::make_shared<LlmClient>(opts.llm, opts.transport);
     Agent::Config acfg;
     acfg.context_tokens = opts.context_tokens > 0 ? opts.context_tokens : resolved.max_model_len;
+    acfg.role_preamble = "Role: Head of Staff. Plan the task as small steps for sub-agents, then synthesize their results.";
     Agent hos(llm, "Head of Staff", acfg);
     PiRunner pi = opts.pi ? opts.pi : active_pi_runner();
     HarnessState hst = load_state(store, id);
@@ -478,6 +489,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 };
                 write_state(store, id, hst);
                 PiRunResult pr = pi(po);
+                for (auto& u : pr.usages) record_turn_usage(store, item, u, step.id);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);
                 Json done = Json::object();
                 done.set("id", step.id);
@@ -495,7 +507,9 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                 }
             } else {
                 usage_sid = step.id;
-                Agent sub(llm, role_name(step.role), acfg);
+                Agent::Config scfg = acfg;
+                scfg.role_preamble = role_preamble(step.role);
+                Agent sub(llm, role_name(step.role), scfg);
                 TurnResult tr = sub.run_turn(step.prompt);
                 record_turn_usage(store, item, tr.usage, step.id);
                 item.tokens_in += tr.tokens_in;

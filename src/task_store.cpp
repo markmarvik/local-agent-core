@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,8 +31,48 @@ bool known_state(const std::string& s) {
     return false;
 }
 
+bool terminal_state(const std::string& s) {
+    return s == "done" || s == "failed" || s == "canceled";
+}
+
+class TaskFileLock {
+public:
+    explicit TaskFileLock(const std::string& dir) {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        fd_ = ::open((dir + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd_ >= 0) {
+            while (::flock(fd_, LOCK_EX) != 0 && errno == EINTR) {
+            }
+        }
+    }
+    ~TaskFileLock() {
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+    }
+    TaskFileLock(const TaskFileLock&) = delete;
+    TaskFileLock& operator=(const TaskFileLock&) = delete;
+
+private:
+    int fd_ = -1;
+};
+
+WorkItem merge_control(WorkItem incoming, const WorkItem& disk) {
+    incoming.paused = disk.paused;
+    if (incoming.approval_id == disk.approval_id && !disk.approval_decision.empty())
+        incoming.approval_decision = disk.approval_decision;
+    if (terminal_state(disk.state)) {
+        incoming.state = disk.state;
+        incoming.error = disk.error;
+        incoming.ended_ms = disk.ended_ms;
+    }
+    return incoming;
+}
+
 void atomic_write(const std::string& path, const std::string& body) {
-    std::string tmp = path + ".tmp";
+    std::string tmp = path + ".tmp." + std::to_string(::getpid());
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) throw std::runtime_error("cannot write " + path);
     out << body;
@@ -174,8 +216,33 @@ std::optional<WorkItem> TaskStore::load(const std::string& id) const {
 void TaskStore::save(const WorkItem& item) {
     if (!valid_id(item.id)) throw std::runtime_error("invalid task id");
     std::lock_guard<std::recursive_mutex> lock(mu_);
-    std::filesystem::create_directories(task_dir(item.id));
-    write_json_file(task_dir(item.id) + "/task.json", item_to_json(item));
+    TaskFileLock flock_guard(task_dir(item.id));
+    std::string path = task_dir(item.id) + "/task.json";
+    WorkItem out = item;
+    if (std::filesystem::is_regular_file(path)) {
+        try {
+            out = merge_control(item, item_from_json(read_json_file(path)));
+        } catch (...) {
+        }
+    }
+    write_json_file(path, item_to_json(out));
+}
+
+bool TaskStore::update_control(const std::string& id, const std::function<bool(WorkItem&)>& fn) {
+    if (!valid_id(id)) return false;
+    std::lock_guard<std::recursive_mutex> lock(mu_);
+    TaskFileLock flock_guard(task_dir(id));
+    std::string path = task_dir(id) + "/task.json";
+    if (!std::filesystem::is_regular_file(path)) return false;
+    WorkItem item;
+    try {
+        item = item_from_json(read_json_file(path));
+    } catch (...) {
+        return false;
+    }
+    if (!fn(item)) return false;
+    write_json_file(path, item_to_json(item));
+    return true;
 }
 
 TaskPage TaskStore::list(int limit, const std::string& cursor) const {
@@ -658,16 +725,17 @@ void TaskStore::write_transcript(const std::string& id, const Json& transcript) 
 }
 
 bool TaskStore::request_cancel(const std::string& id) {
-    auto item = load(id);
-    if (!item) return false;
-    if (item->state == "done" || item->state == "failed" || item->state == "canceled")
-        return false;
-    long long pid = item->pid;
-    item->state = "canceled";
-    item->ended_ms = now_ms();
-    item->updated_ms = item->ended_ms;
-    item->error = "canceled";
-    save(*item);
+    long long pid = 0;
+    bool ok = update_control(id, [&](WorkItem& item) {
+        if (terminal_state(item.state)) return false;
+        pid = item.pid;
+        item.state = "canceled";
+        item.ended_ms = now_ms();
+        item.updated_ms = item.ended_ms;
+        item.error = "canceled";
+        return true;
+    });
+    if (!ok) return false;
     Json data = Json::object();
     data.set("state", "canceled");
     append_event(id, "task.state", data);
@@ -676,52 +744,51 @@ bool TaskStore::request_cancel(const std::string& id) {
 }
 
 bool TaskStore::set_paused(const std::string& id, bool paused) {
-    auto item = load(id);
-    if (!item) return false;
-    if (paused) {
-        if (item->state != "running") return false;
-        item->paused = true;
-        item->updated_ms = now_ms();
-        save(*item);
-        Json data = Json::object();
-        data.set("paused", true);
-        append_event(id, "task.state", data);
+    bool ok = update_control(id, [&](WorkItem& item) {
+        if (paused) {
+            if (item.state != "running") return false;
+            item.paused = true;
+            item.updated_ms = now_ms();
+            return true;
+        }
+        if (!item.paused && item.state != "running") return false;
+        if (terminal_state(item.state)) return false;
+        item.paused = false;
+        item.updated_ms = now_ms();
+        if (item.state != "waiting_approval") item.state = "running";
         return true;
-    }
-    if (!item->paused && item->state != "running") return false;
-    item->paused = false;
-    item->updated_ms = now_ms();
-    if (item->state != "waiting_approval") item->state = "running";
-    save(*item);
+    });
+    if (!ok) return false;
     Json data = Json::object();
-    data.set("paused", false);
+    data.set("paused", paused);
     append_event(id, "task.state", data);
     return true;
 }
 
 bool TaskStore::apply_approval(const std::string& id, const std::string& approval_id, bool approve,
                                std::string& err_code) {
-    auto item = load(id);
-    if (!item) {
-        err_code = "not_found";
+    bool found = false;
+    bool ok = update_control(id, [&](WorkItem& item) {
+        found = true;
+        if (item.state != "waiting_approval" || item.approval_id.empty() || item.approval_id != approval_id)
+            return false;
+        item.approval_decision = approve ? "approve" : "deny";
+        item.updated_ms = now_ms();
+        if (!approve) {
+            item.state = "failed";
+            item.error = "denied";
+            item.ended_ms = item.updated_ms;
+            item.approval_id.clear();
+        }
+        return true;
+    });
+    if (!ok) {
+        err_code = found ? "stale_approval" : "not_found";
         return false;
     }
-    if (item->state != "waiting_approval" || item->approval_id.empty() || item->approval_id != approval_id) {
-        err_code = "stale_approval";
-        return false;
-    }
-    item->approval_decision = approve ? "approve" : "deny";
-    item->updated_ms = now_ms();
-    if (!approve) {
-        item->state = "failed";
-        item->error = "denied";
-        item->ended_ms = item->updated_ms;
-        item->approval_id.clear();
-    }
-    save(*item);
     Json data = Json::object();
     data.set("approval_id", approval_id);
-    data.set("decision", item->approval_decision);
+    data.set("decision", approve ? "approve" : "deny");
     append_event(id, "task.state", data);
     err_code.clear();
     return true;

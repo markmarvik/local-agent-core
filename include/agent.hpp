@@ -85,7 +85,8 @@ public:
     static long long estimate_tokens(const std::string& text);
 
     struct Config {
-        long long context_tokens = 60000;
+        long long context_tokens = 163840;
+        std::string role_preamble;
         long long compact_at = 0;
         long long reply_reserve = 4096;
     };
@@ -102,6 +103,8 @@ public:
     Json events_json(long long since_id) const;
     long long last_event_id() const;
     const std::string& name() const { return name_; }
+    std::string system_prompt() const;
+    std::vector<LlmMessage> history_snapshot() const;
 
     void record_event(const std::string& type, const std::string& agent, const std::string& detail);
     void compact_if_needed();

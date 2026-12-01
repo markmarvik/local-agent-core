@@ -34,6 +34,21 @@ struct LlmChatResult {
 };
 
 void apply_usage_rates(LlmUsage& u);
+
+int max_concurrent_llm();
+std::string llm_slot_dir();
+
+class LlmSlot {
+public:
+    explicit LlmSlot(const std::string& base_url);
+    ~LlmSlot();
+    LlmSlot(const LlmSlot&) = delete;
+    LlmSlot& operator=(const LlmSlot&) = delete;
+    bool held() const { return fd_ >= 0; }
+
+private:
+    int fd_ = -1;
+};
 Json llm_usage_to_json(const LlmUsage& u);
 LlmUsage llm_usage_from_json(const Json& j);
 
@@ -68,7 +83,7 @@ public:
         std::string base_url = "http://127.0.0.1:18020/v1";
         std::string model;
         std::string api_key;
-        int timeout_ms = 30000;
+        int timeout_ms = 600000;
     };
 
     LlmClient(Options opts, std::shared_ptr<HttpTransport> transport)

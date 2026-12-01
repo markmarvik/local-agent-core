@@ -9,6 +9,20 @@ namespace la {
 namespace {
 constexpr int kKeepRecent = 12;
 
+constexpr const char* kBaseSystemPrompt =
+    "You are the Head of Staff, a local orchestrating agent. You coordinate "
+    "sub-agents (research, code, writing), keep the context lean, and answer "
+    "the user directly and concisely.";
+
+std::string stable_system_prompt(const std::string& role_preamble) {
+    std::string s = kBaseSystemPrompt;
+    if (!role_preamble.empty()) {
+        s += "\n\n";
+        s += role_preamble;
+    }
+    return s;
+}
+
 std::string truncate(const std::string& s, std::size_t n) {
     if (s.size() <= n) return s;
     return s.substr(0, n) + "...";
@@ -36,10 +50,7 @@ Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name)
 
 Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg)
     : llm_(std::move(llm)), name_(std::move(name)), created_ms_(now_ms()), cfg_(cfg) {
-    history_.push_back({"system",
-        "You are the Head of Staff, a local orchestrating agent. You coordinate "
-        "sub-agents (research, code, writing), keep the context lean, and answer "
-        "the user directly and concisely."});
+    history_.push_back({"system", stable_system_prompt(cfg_.role_preamble)});
 
     subagents_.push_back({"Researcher", "research", "idle", 0});
     subagents_.push_back({"Coder", "code", "idle", 0});
@@ -50,6 +61,16 @@ Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg)
     t.name = "Daily digest";
     t.schedule = "daily";
     tasks_.push_back(t);
+}
+
+std::string Agent::system_prompt() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return history_.empty() ? std::string() : history_.front().content;
+}
+
+std::vector<LlmMessage> Agent::history_snapshot() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return history_;
 }
 
 TurnResult Agent::run_turn(const std::string& prompt) {
@@ -105,8 +126,8 @@ void Agent::compact_history_locked() {
     long long before = estimate_history_tokens_locked();
     std::vector<LlmMessage> kept;
     kept.push_back(history_.front());
-    std::size_t start = history_.size() - static_cast<std::size_t>(kKeepRecent);
-    if (start < 1) start = 1;
+    std::size_t keep = static_cast<std::size_t>(kKeepRecent);
+    std::size_t start = history_.size() > keep + 1 ? history_.size() - keep : 1;
     for (std::size_t i = start; i < history_.size(); ++i)
         kept.push_back(history_[i]);
     history_ = std::move(kept);
@@ -206,8 +227,11 @@ void Agent::import_state(const Json& j) {
             history_.push_back({m.at("role").as_string(), m.at("content").as_string()});
         }
     }
-    if (history_.empty())
-        history_.push_back({"system", "You are the Head of Staff."});
+    std::string sys = stable_system_prompt(cfg_.role_preamble);
+    if (history_.empty() || history_.front().role != "system")
+        history_.insert(history_.begin(), {"system", sys});
+    else
+        history_.front().content = sys;
 
     const Json& ctx = j.at("context");
     tokens_in_total_ = ctx.at("tokens_in_total").as_int();
