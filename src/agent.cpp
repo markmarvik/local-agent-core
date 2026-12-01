@@ -127,7 +127,10 @@ void Agent::compact_history_locked() {
     std::vector<LlmMessage> kept;
     kept.push_back(history_.front());
     std::size_t keep = static_cast<std::size_t>(kKeepRecent);
-    std::size_t start = history_.size() > keep + 1 ? history_.size() - keep : 1;
+    std::size_t body = history_.size() - 1;
+    if (body <= keep) keep = body / 2 > 1 ? body / 2 : 1;
+    if (body <= keep) return;
+    std::size_t start = history_.size() - keep;
     for (std::size_t i = start; i < history_.size(); ++i)
         kept.push_back(history_[i]);
     history_ = std::move(kept);

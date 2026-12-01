@@ -1800,6 +1800,7 @@ static void test_stable_prefix() {
     }
     auto recs = a.take_compactions();
     CHECK(!recs.empty());
+    for (const auto& r : recs) CHECK(r.before_tokens > r.after_tokens);
     auto hist = a.history_snapshot();
     CHECK(!hist.empty());
     CHECK_EQ(hist.front().content, sys);
