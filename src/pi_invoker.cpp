@@ -114,6 +114,26 @@ int default_pi_timeout_ms() {
     return 4 * 60 * 60 * 1000;
 }
 
+long long pi_session_budget_tokens() {
+    if (const char* v = std::getenv("LAC_PI_SESSION_BUDGET")) {
+        try {
+            long long n = std::stoll(v);
+            if (n >= 0) return n;
+        } catch (...) {
+        }
+    }
+    return 32768;
+}
+
+bool pi_session_has_history(const std::string& session_dir) {
+    std::error_code ec;
+    if (session_dir.empty() || !std::filesystem::is_directory(session_dir, ec)) return false;
+    for (const auto& ent : std::filesystem::directory_iterator(session_dir, ec)) {
+        if (ent.is_regular_file(ec) && ent.path().extension() == ".jsonl" && ent.file_size(ec) > 0) return true;
+    }
+    return false;
+}
+
 namespace {
 
 std::string pi_sessions_root() {

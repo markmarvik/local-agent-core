@@ -1971,6 +1971,143 @@ static void test_step_ids_are_path_safe() {
     std::filesystem::remove_all(dir);
 }
 
+static LlmUsage pi_usage(const std::string& id, long long prompt, long long completion) {
+    LlmUsage u;
+    u.call_id = "pi-" + id;
+    u.model = "hyperqwen";
+    u.prompt_tokens = prompt;
+    u.completion_tokens = completion;
+    u.total_tokens = prompt + completion;
+    return u;
+}
+
+static const char* kPlanABC =
+    R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"plan\",\"plan\":[{\"id\":\"a\",\"role\":\"code\",\"prompt\":\"step a\"},{\"id\":\"b\",\"role\":\"code\",\"prompt\":\"step b\"},{\"id\":\"c\",\"role\":\"code\",\"prompt\":\"step c\"}]}"}}]})JSON";
+
+static void test_pi_session_budget() {
+    unset_model_env();
+    unsetenv("LAC_PI_SESSION_BUDGET");
+    CHECK_EQ(pi_session_budget_tokens(), 32768LL);
+    setenv("LAC_PI_SESSION_BUDGET", "nope", 1);
+    CHECK_EQ(pi_session_budget_tokens(), 32768LL);
+    setenv("LAC_PI_SESSION_BUDGET", "0", 1);
+    CHECK_EQ(pi_session_budget_tokens(), 0LL);
+
+    std::string dir = tmpdir();
+    CHECK(!pi_session_has_history(dir + "/missing"));
+    std::filesystem::create_directories(dir + "/sess");
+    CHECK(!pi_session_has_history(dir + "/sess"));
+    {
+        std::ofstream o(dir + "/sess/s.jsonl");
+        o << "{}\n";
+    }
+    CHECK(pi_session_has_history(dir + "/sess"));
+
+    setenv("LAC_PI_SESSION_BUDGET", "1000", 1);
+    const char* old_root = std::getenv("ARTIXRICE_PI_SESSIONS");
+    std::string saved_root = old_root ? old_root : "";
+    setenv("ARTIXRICE_PI_SESSIONS", (dir + "/pi-sessions").c_str(), 1);
+    TaskStore store(dir + "/state");
+    auto item = store.create("budget", "Build the widget in three steps", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    std::vector<std::string> sessions;
+    std::vector<std::string> prompts;
+    std::map<std::string, long long> prompt_size = {{"a", 5000}, {"b", 200}, {"c", 300}};
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        sessions.push_back(o.session_dir);
+        prompts.push_back(o.prompt);
+        std::string body = o.prompt;
+        auto cur = body.find("CURRENT STEP:\n");
+        if (cur != std::string::npos) body = body.substr(cur);
+        std::string sid = "a";
+        if (body.find("step b") != std::string::npos) sid = "b";
+        if (body.find("step c") != std::string::npos) sid = "c";
+        {
+            std::ofstream f(o.cwd + "/" + sid + ".txt");
+            f << sid;
+        }
+        std::filesystem::create_directories(o.session_dir);
+        {
+            std::ofstream f(o.session_dir + "/session.jsonl", std::ios::app);
+            f << "{\"type\":\"session\",\"id\":\"s\"}\n";
+        }
+        PiRunResult r = pi_ok(o, "finished " + sid + " " + std::string(4000, 'x') + " tail-" + sid);
+        r.usages.push_back(pi_usage(sid + "1", 100, 5));
+        r.usages.push_back(pi_usage(sid + "2", prompt_size[sid], 10));
+        return r;
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, kPlanABC});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, lo, mt), 0);
+    CHECK_EQ(sessions.size(), static_cast<std::size_t>(3));
+    if (sessions.size() == 3) {
+        CHECK(sessions[0] != sessions[1]);
+        CHECK_EQ(sessions[1], sessions[2]);
+        for (const auto& s : sessions) CHECK(valid_pi_session_dir(s, item.id));
+        CHECK(prompts[0].find("Handoff:") == std::string::npos);
+        CHECK(prompts[1].rfind("Handoff:", 0) == 0);
+        CHECK(prompts[1].find("Build the widget in three steps") != std::string::npos);
+        CHECK(prompts[1].find("- a (code, done): step a") != std::string::npos);
+        CHECK(prompts[1].find("- b (code, current): step b") != std::string::npos);
+        CHECK(prompts[1].find("- c (code, pending): step c") != std::string::npos);
+        CHECK(prompts[1].find("- a.txt") != std::string::npos);
+        CHECK(prompts[1].find("tail-a") != std::string::npos);
+        CHECK(prompts[1].find("[...clipped...]") != std::string::npos);
+        CHECK(prompts[1].size() < 4000);
+        CHECK(prompts[1].find("CURRENT STEP:\nstep b") != std::string::npos);
+        CHECK(prompts[2].find("Handoff:") == std::string::npos);
+    }
+    int pi_comps = 0;
+    std::map<std::string, int> usage_by_step;
+    for (const auto& e : store.events(item.id, 0, 200).events) {
+        if (e.type == "llm.usage" && e.data.at("subagent_id").is_string())
+            usage_by_step[e.data.at("subagent_id").as_string()]++;
+        if (e.type != "compaction" || e.data.at("agent").as_string() != "Pi") continue;
+        ++pi_comps;
+        CHECK_EQ(e.data.at("subagent_id").as_string(), std::string("b"));
+        CHECK_EQ(e.data.at("before_tokens").as_int(), 5010LL);
+        CHECK(e.data.at("after_tokens").as_int() > 0);
+        CHECK(e.data.at("after_tokens").as_int() < e.data.at("before_tokens").as_int());
+        CHECK_EQ(e.data.at("compactions").as_int(), 1LL);
+    }
+    CHECK_EQ(pi_comps, 1);
+    CHECK_EQ(usage_by_step["a"], 2);
+    CHECK_EQ(usage_by_step["b"], 2);
+    CHECK_EQ(usage_by_step["c"], 2);
+    {
+        std::ifstream in(store.task_dir(item.id) + "/harness.json");
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        Json hj = Json::parse(text);
+        CHECK_EQ(hj.at("pi_rotations").as_int(), 1LL);
+        CHECK_EQ(hj.at("pi_session_tokens").as_int(), 310LL);
+        CHECK_EQ(hj.at("files_changed").size(), static_cast<std::size_t>(3));
+    }
+
+    setenv("LAC_PI_SESSION_BUDGET", "0", 1);
+    sessions.clear();
+    prompts.clear();
+    auto item2 = store.create("nobudget", "Build it", "", false, dir + "/work2", "");
+    std::filesystem::create_directories(dir + "/work2");
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt2->queue.push_back({200, kPlanABC});
+    CHECK_EQ(run_task_worker(store, item2.id, lo, mt2), 0);
+    CHECK_EQ(sessions.size(), static_cast<std::size_t>(3));
+    if (sessions.size() == 3) {
+        CHECK_EQ(sessions[0], sessions[1]);
+        CHECK_EQ(sessions[1], sessions[2]);
+        for (const auto& p : prompts) CHECK(p.find("Handoff:") == std::string::npos);
+    }
+    unsetenv("LAC_PI_SESSION_BUDGET");
+    if (saved_root.empty()) unsetenv("ARTIXRICE_PI_SESSIONS");
+    else setenv("ARTIXRICE_PI_SESSIONS", saved_root.c_str(), 1);
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
 static void test_sigterm_during_pi_resumes_step() {
     unset_model_env();
     std::string dir = tmpdir();
@@ -2867,6 +3004,7 @@ int main() {
     test_llm_key_resolution();
     test_serve_endpoint_submit();
     test_pi_session_usage();
+    test_pi_session_budget();
     test_llm_semaphore();
     test_stable_prefix();
     test_pi_env_bin_and_errors();

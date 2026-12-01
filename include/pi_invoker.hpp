@@ -36,6 +36,8 @@ std::vector<LlmUsage> read_pi_session_usage(const std::string& session_dir, long
 std::string default_pi_bin();
 std::string default_pi_thinking();
 int default_pi_timeout_ms();
+long long pi_session_budget_tokens();
+bool pi_session_has_history(const std::string& session_dir);
 std::string default_pi_session_dir(const std::string& task_id, const std::string& step_id);
 bool valid_step_id(const std::string& id);
 bool valid_pi_session_dir(const std::string& dir, const std::string& task_id);
