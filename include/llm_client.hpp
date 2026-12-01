@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -10,16 +11,47 @@
 
 namespace la {
 
-// Thrown for every LLM failure: unreachable/busy upstream, timeout,
-// non-200 status, malformed JSON, an "error" member, or a body that lacks
-// a valid choices[0].message envelope.
+struct LlmUsage {
+    std::string call_id;
+    std::string task_id;
+    std::string subagent_id;
+    std::optional<std::string> session_id;
+    std::string model;
+    std::optional<long long> prompt_tokens;
+    std::optional<long long> completion_tokens;
+    std::optional<long long> total_tokens;
+    std::optional<long long> ttft_ms;
+    std::optional<long long> duration_ms;
+    std::optional<double> prompt_tok_s;
+    std::optional<double> gen_tok_s;
+    std::optional<std::string> finish_reason;
+    std::optional<std::string> error_code;
+};
+
+struct LlmChatResult {
+    std::string content;
+    LlmUsage usage;
+};
+
+void apply_usage_rates(LlmUsage& u);
+Json llm_usage_to_json(const LlmUsage& u);
+LlmUsage llm_usage_from_json(const Json& j);
+
 class LlmError : public std::runtime_error {
 public:
     explicit LlmError(const std::string& what) : std::runtime_error(what) {}
+    LlmError(const std::string& what, std::string code, LlmUsage usage)
+        : std::runtime_error(what), code_(std::move(code)), usage_(std::move(usage)) {}
+    const std::string& code() const { return code_; }
+    const LlmUsage& usage() const { return usage_; }
+
+private:
+    std::string code_;
+    LlmUsage usage_;
 };
 
 struct LlmMessage {
-    std::string role;     // "system" | "user" | "assistant"
+    std::string role;
     std::string content;
 
     Json to_json() const {
@@ -35,21 +67,15 @@ public:
     struct Options {
         std::string base_url = "http://127.0.0.1:18020/v1";
         std::string model;
-        std::string api_key;  // optional; sent as "Authorization: Bearer <key>"
+        std::string api_key;
         int timeout_ms = 30000;
     };
 
     LlmClient(Options opts, std::shared_ptr<HttpTransport> transport)
         : opts_(std::move(opts)), transport_(std::move(transport)) {}
 
-    // Returns the assistant message content.
-    // Throws LlmError when:
-    //   - the transport fails (unreachable peer or timeout),
-    //   - the upstream returns a non-200 status,
-    //   - the body is not valid JSON,
-    //   - the body contains an "error" member,
-    //   - the body lacks a valid choices[0].message envelope.
     std::string chat(const std::vector<LlmMessage>& messages);
+    LlmChatResult chat_detailed(const std::vector<LlmMessage>& messages);
 
     const Options& options() const { return opts_; }
 

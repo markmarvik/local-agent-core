@@ -240,6 +240,53 @@ Json TaskStore::truncate_data(Json data, bool& truncated) const {
     return wrap;
 }
 
+
+void add_totals(UsageTotals& tot, const LlmUsage& u) {
+    tot.calls += 1;
+    if (u.prompt_tokens) {
+        tot.prompt_tokens = (tot.prompt_tokens ? *tot.prompt_tokens : 0) + *u.prompt_tokens;
+    }
+    if (u.completion_tokens) {
+        tot.completion_tokens = (tot.completion_tokens ? *tot.completion_tokens : 0) + *u.completion_tokens;
+    }
+    bool countable = !u.error_code.has_value() || u.total_tokens || u.prompt_tokens || u.completion_tokens;
+    if (countable) {
+        if (u.total_tokens && tot.total_complete) {
+            tot.total_tokens = (tot.total_tokens ? *tot.total_tokens : 0) + *u.total_tokens;
+        } else {
+            tot.total_complete = false;
+            tot.total_tokens.reset();
+        }
+    }
+}
+
+Json totals_to_json(const UsageTotals& tot) {
+    Json j = Json::object();
+    if (tot.prompt_tokens) j.set("prompt_tokens", *tot.prompt_tokens);
+    else j.set("prompt_tokens", nullptr);
+    if (tot.completion_tokens) j.set("completion_tokens", *tot.completion_tokens);
+    else j.set("completion_tokens", nullptr);
+    if (tot.total_complete && tot.total_tokens) j.set("total_tokens", *tot.total_tokens);
+    else j.set("total_tokens", nullptr);
+    j.set("calls", tot.calls);
+    return j;
+}
+
+UsageTotals totals_from_json(const Json& j) {
+    UsageTotals t;
+    if (!j.is_object()) return t;
+    if (j.contains("prompt_tokens") && j.at("prompt_tokens").is_number())
+        t.prompt_tokens = j.at("prompt_tokens").as_int();
+    if (j.contains("completion_tokens") && j.at("completion_tokens").is_number())
+        t.completion_tokens = j.at("completion_tokens").as_int();
+    if (j.contains("total_tokens") && j.at("total_tokens").is_number())
+        t.total_tokens = j.at("total_tokens").as_int();
+    if (j.contains("calls") && j.at("calls").is_number())
+        t.calls = j.at("calls").as_int();
+    t.total_complete = (t.calls == 0) || t.total_tokens.has_value();
+    return t;
+}
+
 EventRec TaskStore::append_event(const std::string& task_id, const std::string& type, Json data) {
     EventRec ev;
     ev.ts_ms = now_ms();
@@ -258,6 +305,11 @@ EventRec TaskStore::append_event(const std::string& task_id, const std::string& 
         std::ofstream out(seq_path, std::ios::trunc);
         out << ev.seq << "\n";
     }
+    if (type == "llm.usage" && ev.data.is_object()) {
+        ev.data.set("seq", ev.seq);
+        ev.data.set("ts", ev.ts_ms);
+        ev.data.set("task_id", task_id);
+    }
 
     Json j = event_json(ev);
     std::string line = j.dump() + "\n";
@@ -270,6 +322,31 @@ EventRec TaskStore::append_event(const std::string& task_id, const std::string& 
         t << line;
     }
     return ev;
+}
+
+
+EventRec TaskStore::record_llm_usage(WorkItem& item, LlmUsage usage) {
+    usage.task_id = item.id;
+    apply_usage_rates(usage);
+    add_totals(item.usage_totals, usage);
+    item.usage_last = usage;
+    std::string sid = usage.subagent_id.empty() ? "hos" : usage.subagent_id;
+    bool found = false;
+    for (auto& kv : item.usage_by_subagent) {
+        if (kv.first == sid) {
+            add_totals(kv.second, usage);
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        UsageTotals one;
+        add_totals(one, usage);
+        item.usage_by_subagent.emplace_back(sid, one);
+    }
+    item.updated_ms = now_ms();
+    save(item);
+    return append_event(item.id, "llm.usage", llm_usage_to_json(usage));
 }
 
 EventRec TaskStore::parse_event_line(const std::string& line) const {
@@ -414,6 +491,15 @@ Json TaskStore::item_to_json(const WorkItem& item) const {
     j.set("approval_decision", item.approval_decision);
     j.set("paused", item.paused);
     j.set("require_approval", item.require_approval);
+    j.set("usage_totals", totals_to_json(item.usage_totals));
+    if (item.usage_last)
+        j.set("usage_last", llm_usage_to_json(*item.usage_last));
+    else
+        j.set("usage_last", nullptr);
+    Json by = Json::object();
+    for (const auto& kv : item.usage_by_subagent)
+        by.set(kv.first, totals_to_json(kv.second));
+    j.set("usage_by_subagent", std::move(by));
     return j;
 }
 
@@ -459,6 +545,14 @@ WorkItem TaskStore::item_from_json(const Json& j) const {
     item.approval_decision = j.at("approval_decision").as_string();
     item.paused = j.at("paused").as_bool();
     item.require_approval = j.at("require_approval").as_bool();
+    if (j.contains("usage_totals"))
+        item.usage_totals = totals_from_json(j.at("usage_totals"));
+    if (j.contains("usage_last") && j.at("usage_last").is_object())
+        item.usage_last = llm_usage_from_json(j.at("usage_last"));
+    if (j.contains("usage_by_subagent") && j.at("usage_by_subagent").is_object()) {
+        for (const auto& kv : j.at("usage_by_subagent").items())
+            item.usage_by_subagent.emplace_back(kv.first, totals_from_json(kv.second));
+    }
     return item;
 }
 
@@ -500,8 +594,15 @@ Json TaskStore::public_json(const WorkItem& item) const {
     j.set("created_ms", item.created_ms);
     j.set("updated_ms", item.updated_ms);
     Json usage = Json::object();
-    usage.set("tokens_in", item.tokens_in);
-    usage.set("tokens_out", item.tokens_out);
+    usage.set("totals", totals_to_json(item.usage_totals));
+    if (item.usage_last)
+        usage.set("last", llm_usage_to_json(*item.usage_last));
+    else
+        usage.set("last", nullptr);
+    Json by = Json::object();
+    for (const auto& kv : item.usage_by_subagent)
+        by.set(kv.first, totals_to_json(kv.second));
+    usage.set("by_subagent", std::move(by));
     j.set("usage", std::move(usage));
     if (item.checkpoint) {
         Json c = Json::object();

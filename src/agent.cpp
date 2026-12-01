@@ -65,11 +65,17 @@ TurnResult Agent::run_turn(const std::string& prompt) {
 
     TurnResult result;
     try {
-        result.reply = llm_->chat(history_);
+        LlmChatResult got = llm_->chat_detailed(history_);
+        result.reply = got.content;
+        result.usage = got.usage;
+    } catch (const LlmError& e) {
+        sa.status = "idle";
+        record_event("system", name_, std::string("turn failed: ") + e.what());
+        history_.pop_back();
+        throw;
     } catch (const std::exception& e) {
         sa.status = "idle";
         record_event("system", name_, std::string("turn failed: ") + e.what());
-        // Roll back the user message so the conversation stays consistent.
         history_.pop_back();
         throw;
     }

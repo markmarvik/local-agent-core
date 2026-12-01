@@ -67,6 +67,7 @@ struct TurnResult {
     std::string reply;
     long long tokens_in = 0;
     long long tokens_out = 0;
+    LlmUsage usage;
 };
 
 // The "Head of Staff": owns the conversation, dispatches sub-agents,

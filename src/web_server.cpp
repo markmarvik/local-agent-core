@@ -319,33 +319,73 @@ bool ipv4_bind_is_loopback(const std::string& addr) {
     return (ntohl(a.s_addr) & 0xff000000u) == 0x7f000000u;
 }
 
+bool bind_is_loopback(const std::string& addr) {
+    if (ipv4_bind_is_loopback(addr)) return true;
+    in6_addr a {};
+    if (::inet_pton(AF_INET6, addr.c_str(), &a) != 1) return false;
+    return IN6_IS_ADDR_LOOPBACK(&a);
+}
+
 bool peer_name_is_loopback(int getpeer_rc, const sockaddr_in& peer) {
     if (getpeer_rc != 0) return false;
     if (peer.sin_family != AF_INET) return false;
     return (ntohl(peer.sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
 }
 
+bool peer_name_is_loopback(int getpeer_rc, const sockaddr_storage& peer, socklen_t plen) {
+    (void)plen;
+    if (getpeer_rc != 0) return false;
+    if (peer.ss_family == AF_INET) {
+        const auto* p = reinterpret_cast<const sockaddr_in*>(&peer);
+        return (ntohl(p->sin_addr.s_addr) & 0xff000000u) == 0x7f000000u;
+    }
+    if (peer.ss_family == AF_INET6) {
+        const auto* p = reinterpret_cast<const sockaddr_in6*>(&peer);
+        if (IN6_IS_ADDR_LOOPBACK(&p->sin6_addr)) return true;
+        if (IN6_IS_ADDR_V4MAPPED(&p->sin6_addr)) {
+            in_addr v4{};
+            std::memcpy(&v4, &p->sin6_addr.s6_addr[12], sizeof(v4));
+            return (ntohl(v4.s_addr) & 0xff000000u) == 0x7f000000u;
+        }
+    }
+    return false;
+}
+
 WebServer::WebServer(WebOptions opts, std::shared_ptr<Agent> agent)
     : opts_(std::move(opts)),
       agent_(std::move(agent)),
-      bind_is_loopback_(ipv4_bind_is_loopback(opts_.bind)) {}
+      bind_is_loopback_(bind_is_loopback(opts_.bind)) {}
 
 WebServer::~WebServer() { stop(); }
 
 bool WebServer::listen_on(int& fd, const std::string& bind, int port) {
-    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    in_addr v4{};
+    in6_addr v6{};
+    int family = 0;
+    if (::inet_pton(AF_INET, bind.c_str(), &v4) == 1) family = AF_INET;
+    else if (::inet_pton(AF_INET6, bind.c_str(), &v6) == 1) family = AF_INET6;
+    else return false;
+
+    fd = ::socket(family, SOCK_STREAM, 0);
     if (fd < 0) return false;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (::inet_pton(AF_INET, bind.c_str(), &addr.sin_addr) != 1) {
-        ::close(fd);
-        fd = -1;
-        return false;
+    int rc = -1;
+    if (family == AF_INET) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        addr.sin_addr = v4;
+        rc = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    } else {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_port = htons(static_cast<uint16_t>(port));
+        addr.sin6_addr = v6;
+        rc = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     }
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    if (rc != 0) {
         ::close(fd);
         fd = -1;
         return false;
@@ -360,7 +400,7 @@ bool WebServer::listen_on(int& fd, const std::string& bind, int port) {
 
 bool WebServer::start() {
     if (!listen_on(listen_fd_, opts_.bind, opts_.port)) return false;
-    bind_is_loopback_ = ipv4_bind_is_loopback(opts_.bind);
+    bind_is_loopback_ = bind_is_loopback(opts_.bind);
     if (api_enabled_ && !bind_is_loopback_) {
         int port = opts_.api_port;
         if (port == opts_.port) {
@@ -398,7 +438,7 @@ void WebServer::stop() {
 
 void WebServer::accept_loop(int fd, bool listener_is_loopback) {
     while (running_) {
-        sockaddr_in peer{};
+        sockaddr_storage peer{};
         socklen_t len = sizeof(peer);
         int cfd = ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &len);
         if (cfd < 0) {
@@ -453,10 +493,10 @@ void WebServer::handle_conn(int fd, bool listener_is_loopback) {
     HttpResponse resp;
     try {
         HttpRequest req = parse_request(raw);
-        sockaddr_in peer{};
+        sockaddr_storage peer{};
         socklen_t plen = sizeof(peer);
         int gprc = ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen);
-        bool loopback = listener_is_loopback && peer_name_is_loopback(gprc, peer);
+        bool loopback = listener_is_loopback && peer_name_is_loopback(gprc, peer, plen);
         if (api_enabled_ && is_sse_path(req.method, req.path)) {
             if (!loopback) {
                 resp = api_error(403, "forbidden", "API is loopback-only");
@@ -519,22 +559,32 @@ HttpResponse WebServer::handle(const HttpRequest& req, bool loopback, bool serve
         return HttpResponse::html(std::string(embedded_page()));
     }
 
-    if (req.method == "GET" && path == "/api/state")
+    auto require_dashboard_auth = [&](HttpResponse& err) -> bool {
+        if (serve_api) return true;
+        if (!api_enabled_) {
+            err = api_error(503, "unavailable", "API is not configured");
+            return false;
+        }
+        return authorize_ctx(req, api_, err);
+    };
+
+    if (req.method == "GET" && path == "/api/state") {
+        HttpResponse err;
+        if (!require_dashboard_auth(err)) return err;
         return HttpResponse::json(200, agent_->state_json().dump());
+    }
 
     if (req.method == "GET" && path == "/api/events") {
+        HttpResponse err;
+        if (!require_dashboard_auth(err)) return err;
         long long since = 0;
-        if (auto v = req.query_arg("since")) {
-            try {
-                since = std::stoll(*v);
-            } catch (...) {
-                since = 0;
-            }
-        }
+        if (!parse_event_cursor(req, since, err)) return err;
         return HttpResponse::json(200, agent_->events_json(since).dump());
     }
 
     if (req.method == "POST" && path == "/api/chat") {
+        HttpResponse err;
+        if (!require_dashboard_auth(err)) return err;
         Json body;
         try {
             body = Json::parse(req.body);

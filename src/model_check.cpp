@@ -228,6 +228,7 @@ ResolvedModel pick_resolved_model(const std::vector<ModelRecord>& records, const
 }
 
 long long default_context_tokens(long long reported_max_model_len) {
+    (void)reported_max_model_len;
     if (const char* env = std::getenv("LAC_CONTEXT_LEN")) {
         try {
             long long n = std::stoll(env);
@@ -235,7 +236,6 @@ long long default_context_tokens(long long reported_max_model_len) {
         } catch (...) {
         }
     }
-    if (reported_max_model_len >= 1024) return reported_max_model_len;
     return 60000;
 }
 

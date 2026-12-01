@@ -226,7 +226,7 @@ int run_server(const la::Cli& cli) {
     if (server.api_on_separate_listener()) {
         std::cout << "[web] UI started; Head of Staff API on http://127.0.0.1:" << server.api_port()
                   << "/api/v1\n";
-    } else if (la::ipv4_bind_is_loopback(wopts.bind)) {
+    } else if (la::bind_is_loopback(wopts.bind)) {
         std::cout << "[serve] Head of Staff API on http://" << wopts.bind << ":" << wopts.port
                   << "/api/v1\n";
     } else {

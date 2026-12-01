@@ -10,6 +10,7 @@
 #include "api_limits.hpp"
 #include "http.hpp"
 #include "json.hpp"
+#include "llm_client.hpp"
 
 namespace la {
 
@@ -26,7 +27,16 @@ struct Checkpoint {
     std::string summary;
 };
 
+struct UsageTotals {
+    std::optional<long long> prompt_tokens;
+    std::optional<long long> completion_tokens;
+    std::optional<long long> total_tokens;
+    long long calls = 0;
+    bool total_complete = true;
+};
+
 struct WorkItem {
+
     std::string id;
     std::string title;
     std::string prompt;
@@ -52,6 +62,9 @@ struct WorkItem {
     std::string approval_decision;
     bool paused = false;
     bool require_approval = false;
+    UsageTotals usage_totals;
+    std::optional<LlmUsage> usage_last;
+    std::vector<std::pair<std::string, UsageTotals>> usage_by_subagent;
 };
 
 struct EventRec {
@@ -94,6 +107,7 @@ public:
     TaskPage list(int limit, const std::string& cursor) const;
 
     EventRec append_event(const std::string& task_id, const std::string& type, Json data);
+    EventRec record_llm_usage(WorkItem& item, LlmUsage usage);
     EventPage events(const std::string& task_id, long long since, int limit) const;
     EventPage all_events(long long since, int limit) const;
 

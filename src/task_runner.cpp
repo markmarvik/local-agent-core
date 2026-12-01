@@ -120,11 +120,14 @@ int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options 
     try {
         turn = agent->run_turn(item.prompt);
     } catch (const LlmError& e) {
+        LlmUsage u = e.usage();
+        u.subagent_id = "hos";
+        if (u.model.empty()) u.model = item.model;
         item.state = "failed";
         item.error = e.what();
         item.ended_ms = TaskStore::now_ms();
         item.updated_ms = item.ended_ms;
-        store.save(item);
+        store.record_llm_usage(item, std::move(u));
         Json err = Json::object();
         err.set("error", e.what());
         store.append_event(id, "error", err);
@@ -134,6 +137,14 @@ int run_task_worker(TaskStore& store, const std::string& id, LlmClient::Options 
         return 1;
     }
 
+    {
+        LlmUsage u = turn.usage;
+        u.subagent_id = "hos";
+        if (u.model.empty()) u.model = item.model;
+        store.record_llm_usage(item, std::move(u));
+        auto fresh_u = store.load(id);
+        if (fresh_u) item = *fresh_u;
+    }
     item.tokens_in += turn.tokens_in;
     item.tokens_out += turn.tokens_out;
     item.result = turn.reply;

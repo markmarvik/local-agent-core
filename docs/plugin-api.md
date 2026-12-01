@@ -160,7 +160,28 @@ Task model:
   ],
   "created_ms": 0,
   "updated_ms": 0,
-  "usage": { "tokens_in": 12, "tokens_out": 40 },
+  "usage": {
+    "totals": { "prompt_tokens": 128, "completion_tokens": 32, "total_tokens": 160, "calls": 1 },
+    "last": {
+      "call_id": "c0123456789abcdef",
+      "task_id": "t0123456789abcdef",
+      "subagent_id": "hos",
+      "session_id": null,
+      "model": "hyperqwen",
+      "prompt_tokens": 128,
+      "completion_tokens": 32,
+      "total_tokens": 160,
+      "ttft_ms": 210,
+      "duration_ms": 840,
+      "prompt_tok_s": 609.5238095238095,
+      "gen_tok_s": 50.79365079365079,
+      "finish_reason": "stop",
+      "error_code": null
+    },
+    "by_subagent": {
+      "hos": { "prompt_tokens": 128, "completion_tokens": 32, "total_tokens": 160, "calls": 1 }
+    }
+  },
   "checkpoint": { "seq": 1, "ts_ms": 0, "summary": "…" },
   "summary": "…",
   "result": "…",
@@ -197,9 +218,21 @@ Task model:
 require that exact id; a stale or mismatched id returns `409`
 `stale_approval`. There is no generic exec verb.
 
+The same `usage` object is returned by `GET /api/v1/tasks/<id>` and by
+`lac task status` / `task result`. `totals` sums server-reported
+`prompt_tokens` and `completion_tokens` across calls. `totals.total_tokens`
+is the sum of server-reported `total_tokens` only when every counted call
+reported it; it is never computed as prompt plus completion, and it is
+`null` if any counted call omitted it. `last` is the most recent call (or
+`null` before the first call). `by_subagent` is keyed by `subagent_id`.
+These field names are proposed to Relay and may change slightly.
+
 ### Events (poll)
 
 `GET /api/v1/tasks/<id>/events?since=<seq>&limit=20`
+
+A non-numeric or negative `since` (and an invalid `Last-Event-ID` on the
+SSE stream) returns `400` `invalid_request`.
 
 ### Events (SSE)
 
@@ -210,7 +243,50 @@ require that exact id; a stale or mismatched id returns `409`
 - Resume with `Last-Event-ID` and/or `?since=<seq>`
 - Event types: `task.created`, `task.state`, `agent.spawned`,
   `agent.message`, `checkpoint`, `compaction`, `approval.requested`,
-  `task.result`, `error`
+  `task.result`, `error`, `llm.usage`
+
+Each completed model call (success or failure) emits one `llm.usage`
+event. The envelope is the same as other events; `data` holds the call
+record. `seq` and `ts` in `data` match the envelope `seq` and `ts_ms`.
+The payload never includes prompts, completions, tool arguments, or keys.
+
+```json
+{
+  "seq": 8,
+  "ts_ms": 1733050000000,
+  "type": "llm.usage",
+  "task_id": "t0123456789abcdef",
+  "data": {
+    "seq": 8,
+    "ts": 1733050000000,
+    "call_id": "c0123456789abcdef",
+    "task_id": "t0123456789abcdef",
+    "subagent_id": "hos",
+    "session_id": null,
+    "model": "hyperqwen",
+    "prompt_tokens": 128,
+    "completion_tokens": 32,
+    "total_tokens": 160,
+    "ttft_ms": 210,
+    "duration_ms": 840,
+    "prompt_tok_s": 609.5238095238095,
+    "gen_tok_s": 50.79365079365079,
+    "finish_reason": "stop",
+    "error_code": null
+  },
+  "truncated": false
+}
+```
+
+Chat completions are requested with `stream: true` and
+`stream_options.include_usage`. `ttft_ms` is measured from request send
+to the first streamed token. `prompt_tok_s` is `prompt_tokens / (ttft_ms/1000)`
+and `gen_tok_s` is `completion_tokens / ((duration_ms - ttft_ms)/1000)`.
+Any unmeasured field is `null` (never invented). `ttft_ms` (and therefore
+both rates) is `null` when the call did not stream or the first-token
+boundary was not observed. `total_tokens` is `null` unless the server
+reported it. `error_code` is `null` on success.
+
 
 Example stream frame:
 
@@ -230,9 +306,15 @@ newer, or when its `id` is listed in `LAC_MODEL` / `LAC_MODEL_ALLOWLIST`
 (the built-in allowlist includes `hyperqwen`). Auto-pick prefers the
 `hyperqwen` alias when it is served and acceptable.
 
-`max_model_len` from `/v1/models` (if present) is the context window;
-otherwise the default is `60000`. Compaction triggers at about 70% of
-that window minus a reply reserve (~4096 tokens).
+The context window defaults to `60000` (ops cap) even if `/v1/models`
+reports a larger `max_model_len`. `LAC_CONTEXT_LEN` overrides that
+default. Compaction triggers at about 70% of the window minus a reply
+reserve (~4096 tokens).
+
+`--bind ::1` is treated as loopback, same as `127.0.0.1`. On a
+non-loopback `--web` listener, `GET /api/state`, `GET /api/events`, and
+`POST /api/chat` require the same bearer token as `/api/v1`. A bad
+`since=` on those event routes is `400`.
 
 Environment (never print secret values):
 

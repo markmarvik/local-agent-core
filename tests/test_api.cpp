@@ -1,4 +1,5 @@
 #include <chrono>
+#include <functional>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <vector>
 
 #include "api_auth.hpp"
@@ -53,9 +56,13 @@ struct MockTransport : HttpTransport {
     };
     std::vector<Reply> queue;
     bool unreachable = false;
+    bool chat_unreachable = false;
     int calls = 0;
     std::string last_method;
     std::string last_path;
+    std::string last_body;
+    std::vector<std::string> stream_parts;
+    int stream_gap_ms = 0;
 
     std::optional<UpstreamResponse> request(
         const std::string& host, int port, const std::string& method,
@@ -65,11 +72,12 @@ struct MockTransport : HttpTransport {
         (void)host;
         (void)port;
         (void)headers;
-        (void)body;
+        last_body = body;
         ++calls;
         last_method = method;
         last_path = path;
-        if (unreachable) return std::nullopt;
+        if (unreachable || (chat_unreachable && path.find("chat") != std::string::npos))
+            return std::nullopt;
         if (queue.empty()) {
             if (path.find("/models") != std::string::npos)
                 return UpstreamResponse{200, "{\"data\":[{\"id\":\"Qwen3.8-27B\"}]}"};
@@ -79,6 +87,32 @@ struct MockTransport : HttpTransport {
         Reply r = queue.front();
         queue.erase(queue.begin());
         return UpstreamResponse{r.status, r.body};
+    }
+
+    std::optional<UpstreamResponse> request_stream(
+        const std::string& host, int port, const std::string& method,
+        const std::string& path,
+        const std::vector<std::pair<std::string, std::string>>& headers,
+        const std::string& body,
+        const std::function<void(const char*, std::size_t)>& on_chunk) override {
+        if (stream_parts.empty())
+            return HttpTransport::request_stream(host, port, method, path, headers, body, on_chunk);
+        last_body = body;
+        ++calls;
+        last_method = method;
+        last_path = path;
+        if (unreachable || (chat_unreachable && path.find("chat") != std::string::npos))
+            return std::nullopt;
+        UpstreamResponse r;
+        r.status = 200;
+        for (std::size_t i = 0; i < stream_parts.size(); ++i) {
+            if (i && stream_gap_ms > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(stream_gap_ms));
+            if (on_chunk && !stream_parts[i].empty())
+                on_chunk(stream_parts[i].data(), stream_parts[i].size());
+            r.body += stream_parts[i];
+        }
+        return r;
     }
 };
 
@@ -144,7 +178,10 @@ static void test_model_check() {
     CHECK_EQ(recs[1].max_model_len, 98304LL);
     auto picked = pick_resolved_model(recs, "");
     CHECK_EQ(picked.id, std::string("hyperqwen"));
-    CHECK_EQ(picked.max_model_len, 98304LL);
+    CHECK_EQ(picked.max_model_len, 60000LL);
+    setenv("LAC_CONTEXT_LEN", "98304", 1);
+    CHECK_EQ(pick_resolved_model(recs, "").max_model_len, 98304LL);
+    unsetenv("LAC_CONTEXT_LEN");
     CHECK_EQ(pick_resolved_model(recs, "hyperqwen").id, std::string("hyperqwen"));
     CHECK_EQ(pick_resolved_model(recs, "swift-1.5-uncensored").id, std::string("swift-1.5-uncensored"));
 
@@ -182,9 +219,12 @@ static void test_model_check() {
     CHECK(threw);
 
     CHECK_EQ(default_context_tokens(0), 60000LL);
-    CHECK_EQ(default_context_tokens(98304), 98304LL);
+    CHECK_EQ(default_context_tokens(98304), 60000LL);
     CHECK_EQ(compact_threshold(60000, 0, 4096), 60000LL * 70 / 100 - 4096);
     CHECK_EQ(compact_threshold(98304, 0, 4096), 98304LL * 70 / 100 - 4096);
+    setenv("LAC_CONTEXT_LEN", "98304", 1);
+    CHECK_EQ(default_context_tokens(0), 98304LL);
+    unsetenv("LAC_CONTEXT_LEN");
     setenv("LAC_CONTEXT_LEN", "60000", 1);
     CHECK_EQ(default_context_tokens(98304), 60000LL);
     unsetenv("LAC_CONTEXT_LEN");
@@ -238,6 +278,12 @@ static void test_cli_parse() {
     CHECK(st.ok);
     CHECK_EQ(loopbind.bind, std::string("127.0.0.1"));
     CHECK(!loopbind.bind_ignored);
+
+    Cli v6;
+    st = parse_cli({"serve", "--bind", "::1"}, v6);
+    CHECK(st.ok);
+    CHECK_EQ(v6.bind, std::string("::1"));
+    CHECK(!v6.bind_ignored);
 
     Cli bad;
     st = parse_cli({"task"}, bad);
@@ -604,6 +650,233 @@ static void test_worker_happy_and_approval() {
     std::filesystem::remove_all(dir);
 }
 
+
+static void test_llm_usage() {
+    LlmUsage u;
+    u.prompt_tokens = 100;
+    u.completion_tokens = 30;
+    u.ttft_ms = 2000;
+    u.duration_ms = 5000;
+    apply_usage_rates(u);
+    CHECK(u.prompt_tok_s.has_value());
+    CHECK(u.gen_tok_s.has_value());
+    CHECK(*u.prompt_tok_s > 49.9 && *u.prompt_tok_s < 50.1);
+    CHECK(*u.gen_tok_s > 9.9 && *u.gen_tok_s < 10.1);
+    u.ttft_ms = 0;
+    apply_usage_rates(u);
+    CHECK(!u.prompt_tok_s);
+    u.ttft_ms = 2000;
+    u.duration_ms = 2000;
+    apply_usage_rates(u);
+    CHECK(!u.gen_tok_s);
+    u.ttft_ms.reset();
+    u.duration_ms = 10;
+    apply_usage_rates(u);
+    CHECK(!u.prompt_tok_s);
+    CHECK(!u.gen_tok_s);
+
+    auto mt = std::make_shared<MockTransport>();
+    mt->stream_gap_ms = 25;
+    mt->stream_parts = {
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":30,\"total_tokens\":130},\"choices\":[]}\n\n"
+        "data: [DONE]\n\n",
+    };
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    o.model = "hyperqwen";
+    LlmClient llm(o, mt);
+    LlmChatResult got = llm.chat_detailed({{"user", "hello"}});
+    CHECK_EQ(got.content, std::string("Hi"));
+    CHECK(mt->last_body.find("\"stream\":true") != std::string::npos ||
+          mt->last_body.find("\"stream\": true") != std::string::npos);
+    Json sent = Json::parse(mt->last_body);
+    CHECK(sent.at("stream").as_bool());
+    CHECK(sent.at("stream_options").at("include_usage").as_bool());
+    CHECK(got.usage.prompt_tokens.has_value() && *got.usage.prompt_tokens == 100);
+    CHECK(got.usage.completion_tokens.has_value() && *got.usage.completion_tokens == 30);
+    CHECK(got.usage.total_tokens.has_value() && *got.usage.total_tokens == 130);
+    CHECK(got.usage.ttft_ms.has_value());
+    CHECK(got.usage.duration_ms.has_value());
+    CHECK(*got.usage.duration_ms >= *got.usage.ttft_ms);
+    CHECK(got.usage.finish_reason.has_value() && *got.usage.finish_reason == "stop");
+    CHECK(!got.usage.error_code);
+    if (got.usage.ttft_ms && *got.usage.ttft_ms > 0)
+        CHECK(got.usage.prompt_tok_s.has_value());
+    if (got.usage.ttft_ms && got.usage.duration_ms && *got.usage.duration_ms > *got.usage.ttft_ms)
+        CHECK(got.usage.gen_tok_s.has_value());
+
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"});
+    LlmClient llm2(o, mt2);
+    LlmChatResult plain = llm2.chat_detailed({{"user", "hello"}});
+    CHECK_EQ(plain.content, std::string("ok"));
+    CHECK(!plain.usage.ttft_ms);
+    CHECK(!plain.usage.prompt_tok_s);
+    CHECK(!plain.usage.gen_tok_s);
+    CHECK(plain.usage.prompt_tokens.has_value() && *plain.usage.prompt_tokens == 10);
+    CHECK(plain.usage.completion_tokens.has_value() && *plain.usage.completion_tokens == 5);
+    CHECK(!plain.usage.total_tokens);
+    CHECK(!plain.usage.error_code);
+    CHECK(plain.usage.total_tokens != std::optional<long long>(15));
+
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("t", "hello", "", false);
+    auto mt3 = std::make_shared<MockTransport>();
+    mt3->queue.push_back({200, "{\"data\":[{\"id\":\"Qwen3.8-27B\"}]}"});
+    mt3->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}"});
+    LlmClient::Options wo;
+    wo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, wo, mt3), 0);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("done"));
+    CHECK(done->usage_totals.calls >= 1);
+    CHECK(done->usage_last.has_value());
+    CHECK(done->usage_last->error_code == std::nullopt);
+    Json pub = store.public_json(*done);
+    CHECK(pub.at("usage").at("totals").at("calls").as_int() >= 1);
+    CHECK(pub.at("usage").at("totals").at("prompt_tokens").as_int() == 12);
+    CHECK(pub.at("usage").at("totals").at("completion_tokens").as_int() == 4);
+    CHECK(pub.at("usage").at("totals").at("total_tokens").as_int() == 16);
+    CHECK(pub.at("usage").at("last").is_object());
+    CHECK(pub.at("usage").at("by_subagent").at("hos").is_object());
+    auto evs = store.events(item.id, 0, 100);
+    int usage_n = 0;
+    for (const auto& e : evs.events) {
+        if (e.type != "llm.usage") continue;
+        ++usage_n;
+        CHECK(e.data.contains("seq"));
+        CHECK(e.data.contains("ts"));
+        CHECK_EQ(e.data.at("task_id").as_string(), item.id);
+        CHECK_EQ(e.data.at("subagent_id").as_string(), std::string("hos"));
+        CHECK(e.data.at("error_code").is_null());
+        CHECK(!e.data.contains("prompt"));
+        CHECK(!e.data.contains("content"));
+        CHECK(!e.data.contains("text"));
+        CHECK(!e.data.contains("messages"));
+        CHECK(!e.data.contains("api_key"));
+        Json env = store.event_json(e);
+        CHECK_EQ(env.at("type").as_string(), std::string("llm.usage"));
+        CHECK_EQ(env.at("data").at("seq").as_int(), e.seq);
+    }
+    CHECK(usage_n >= 1);
+
+    auto itemf = store.create("f", "fail please", "", false);
+    auto mt4 = std::make_shared<MockTransport>();
+    mt4->chat_unreachable = true;
+    int rc = run_task_worker(store, itemf.id, wo, mt4);
+    CHECK(rc != 0);
+    auto failed = store.load(itemf.id);
+    CHECK(failed.has_value());
+    CHECK_EQ(failed->state, std::string("failed"));
+    auto evf = store.events(itemf.id, 0, 100);
+    bool saw_fail_usage = false;
+    for (const auto& e : evf.events) {
+        if (e.type != "llm.usage") continue;
+        saw_fail_usage = true;
+        CHECK(e.data.at("error_code").is_string());
+        CHECK_EQ(e.data.at("error_code").as_string(), std::string("unreachable"));
+        CHECK(!e.data.contains("prompt"));
+        CHECK(!e.data.contains("content"));
+    }
+    CHECK(saw_fail_usage);
+    std::filesystem::remove_all(dir);
+}
+
+static void test_web_dashboard_auth_since_and_v6() {
+    CHECK(bind_is_loopback("127.0.0.1"));
+    CHECK(bind_is_loopback("::1"));
+    CHECK(!bind_is_loopback("0.0.0.0"));
+    CHECK(!bind_is_loopback("::"));
+
+    sockaddr_storage v6{};
+    v6.ss_family = AF_INET6;
+    auto* p6 = reinterpret_cast<sockaddr_in6*>(&v6);
+    p6->sin6_family = AF_INET6;
+    ::inet_pton(AF_INET6, "::1", &p6->sin6_addr);
+    CHECK(peer_name_is_loopback(0, v6, sizeof(v6)));
+    CHECK(!peer_name_is_loopback(-1, v6, sizeof(v6)));
+
+    auto agent = std::make_shared<Agent>(std::make_shared<LlmClient>(LlmClient::Options{}, std::make_shared<MockTransport>()));
+    WebOptions lan;
+    lan.bind = "0.0.0.0";
+    lan.port = 0;
+    WebServer lan_server(lan, agent);
+    std::string dir = tmpdir();
+    std::string tokpath = dir + "/api-token";
+    std::string tok = load_or_create_api_token(tokpath);
+    auto store = std::make_shared<TaskStore>(dir);
+    ApiContext ctx;
+    ctx.store = store;
+    ctx.agent = agent;
+    ctx.token = tok;
+    ctx.token_path = tokpath;
+    lan_server.set_api_context(ctx);
+
+    HttpRequest st;
+    st.method = "GET";
+    st.path = "/api/state";
+    auto r = lan_server.handle(st, true);
+    CHECK_EQ(r.status, 401);
+    st.headers.push_back({"authorization", "Bearer " + tok});
+    r = lan_server.handle(st, true);
+    CHECK_EQ(r.status, 200);
+
+    HttpRequest ev;
+    ev.method = "GET";
+    ev.path = "/api/events";
+    ev.query = "since=abc";
+    ev.headers.push_back({"authorization", "Bearer " + tok});
+    r = lan_server.handle(ev, true);
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_request"));
+
+    HttpRequest chat;
+    chat.method = "POST";
+    chat.path = "/api/chat";
+    chat.body = "{\"prompt\":\"hi\"}";
+    r = lan_server.handle(chat, true);
+    CHECK_EQ(r.status, 401);
+
+    WebOptions loc;
+    loc.bind = "127.0.0.1";
+    loc.port = 0;
+    WebServer local(loc, agent);
+    local.set_api_context(ctx);
+    HttpRequest open;
+    open.method = "GET";
+    open.path = "/api/state";
+    r = local.handle(open, true);
+    CHECK_EQ(r.status, 200);
+
+    auto evtask = store->create("ev", "p", "", false);
+    HttpRequest bad;
+    bad.method = "GET";
+    bad.path = "/api/v1/tasks/" + evtask.id + "/events";
+    bad.query = "since=nope";
+    bad.headers.push_back({"authorization", "Bearer " + tok});
+    r = local.handle(bad, true);
+    CHECK_EQ(r.status, 400);
+
+    WebOptions v6opt;
+    v6opt.bind = "::1";
+    v6opt.port = 18291;
+    WebServer v6srv(v6opt, agent);
+    bool started = v6srv.start();
+    if (started) v6srv.stop();
+    CHECK(bind_is_loopback("::1"));
+
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     test_model_check();
     test_model_unreachable();
@@ -615,6 +888,8 @@ int main() {
     test_review_fail_open();
     test_worker_unreachable();
     test_worker_happy_and_approval();
+    test_llm_usage();
+    test_web_dashboard_auth_since_and_v6();
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;

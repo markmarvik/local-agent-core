@@ -26,16 +26,6 @@ int query_limit(const HttpRequest& req) {
     }
 }
 
-long long query_since(const HttpRequest& req) {
-    auto v = req.query_arg("since");
-    if (!v) return 0;
-    try {
-        return std::stoll(*v);
-    } catch (...) {
-        return 0;
-    }
-}
-
 std::string query_cursor(const HttpRequest& req) {
     auto v = req.query_arg("cursor");
     return v ? *v : "";
@@ -186,8 +176,11 @@ HttpResponse get_task(ApiContext& ctx, const std::string& id) {
 }
 
 HttpResponse get_task_events(const HttpRequest& req, ApiContext& ctx, const std::string& id) {
+    long long since = 0;
+    HttpResponse err;
+    if (!parse_event_cursor(req, since, err)) return err;
     if (!ctx.store->load(id)) return api_error(404, "not_found", "task not found");
-    auto page = ctx.store->events(id, query_since(req), query_limit(req));
+    auto page = ctx.store->events(id, since, query_limit(req));
     Json arr = Json::array();
     for (const auto& e : page.events) arr.push_back(ctx.store->event_json(e));
     Json j = Json::object();

@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "web_server.hpp"
 
 #include <unistd.h>
 #include <cstdio>
@@ -121,13 +122,8 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
         cli.port = api_port_from_env();
     if (cli.mode == Cli::Mode::Serve) {
         bool loop = false;
-        if (cli.bind_set) {
-            unsigned a = 0, b = 0, c = 0, d = 0;
-            char extra = 0;
-            if (std::sscanf(cli.bind.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) == 4 &&
-                a == 127 && b < 256 && c < 256 && d < 256)
-                loop = true;
-        }
+        if (cli.bind_set)
+            loop = bind_is_loopback(cli.bind);
         if (cli.bind_set && !loop) {
             cli.bind_ignored = true;
             cli.bind = "127.0.0.1";

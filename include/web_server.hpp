@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <netinet/in.h>
+#include <sys/socket.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -24,7 +25,9 @@ struct WebOptions {
 };
 
 bool ipv4_bind_is_loopback(const std::string& addr);
+bool bind_is_loopback(const std::string& addr);
 bool peer_name_is_loopback(int getpeer_rc, const sockaddr_in& peer);
+bool peer_name_is_loopback(int getpeer_rc, const sockaddr_storage& peer, socklen_t plen);
 
 // Built-in LAN web UI: HTTP/1.1 server over plain POSIX sockets with no
 // external web dependencies.

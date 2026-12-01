@@ -26,6 +26,7 @@ struct ApiContext {
 bool is_api_v1_path(const std::string& path);
 bool is_sse_path(const std::string& method, const std::string& path);
 bool parse_event_cursor(const HttpRequest& req, long long& since, HttpResponse& err);
+bool authorize_ctx(const HttpRequest& req, ApiContext& ctx, HttpResponse& err);
 HttpResponse handle_v1(const HttpRequest& req, ApiContext& ctx);
 void stream_sse(int fd, const HttpRequest& req, ApiContext& ctx, std::atomic<bool>& running);
 

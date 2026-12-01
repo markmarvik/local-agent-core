@@ -474,6 +474,11 @@ static void test_web_events() {
     req.query = "";
     r = server.handle(req);
     CHECK(Json::parse(r.body).size() > arr.size());
+
+    req.query = "since=abc";
+    r = server.handle(req);
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_request"));
 }
 
 static void test_web_chat_ok() {
