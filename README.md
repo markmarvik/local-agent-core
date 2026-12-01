@@ -24,6 +24,20 @@ Without `--web` it runs a stdin REPL.
 - `GET /api/events?since=ID` — tool calls, sub-agent switches, compactions
 - `POST /api/chat` `{"prompt": "..."}` — one turn; `503` JSON when vLLM is busy
 
+## Persistent daemon
+
+`scripts/lac-daemon` runs one long-lived serve for the companion and Relay plugins.
+
+```
+./scripts/lac-daemon install [ref]
+lac-daemon start|stop|restart|status
+```
+
+- `install [ref]` builds `ref` (default: this checkout) in a throwaway worktree and installs the binary to `~/.local/lib/local-agent-core/local-agent-core` and the wrapper to `~/.local/bin/lac-daemon`. Run `lac-daemon restart` afterwards.
+- The API listens on `127.0.0.1:18090`. State, `api-token` (0600), the pidfile and `logs/lac-daemon.log` live in `~/.local/share/local-agent-core`.
+- The HyperQwen key is read from the `hyperqwen` provider in `~/.pi/agent/models.json` into a 0600 `llm-api-key` file on each start. Set `LAC_LLM_API_KEY_FILE` to use another file.
+- `start` is idempotent, clears a stale pidfile and refuses to start if the port is taken. `login` is a quiet `start` for session startup scripts, e.g. `command -v lac-daemon >/dev/null && (lac-daemon login >/dev/null 2>&1 &)` in `~/.xinitrc`.
+
 ## Test
 
 ```bash

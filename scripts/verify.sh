@@ -13,11 +13,11 @@ mkdir -p "$BUILD"
 export LAC_LLM_SLOT_DIR="$(pwd)/$BUILD/llm-slots"
 unset LAC_LLM_API_KEY LAC_LLM_API_KEY_FILE
 
-echo "==> [1/6] compile local-agent-core"
+echo "==> [1/7] compile local-agent-core"
 # shellcheck disable=SC2086
 $CXX $CXXFLAGS -Iinclude -o "$BUILD/local-agent-core" $CORE_SRC src/main.cpp
 
-echo "==> [2/6] compile + run offline unit tests (mocked HttpTransport, no vLLM)"
+echo "==> [2/7] compile + run offline unit tests (mocked HttpTransport, no vLLM)"
 # shellcheck disable=SC2086
 $CXX $CXXFLAGS -Iinclude -o "$BUILD/test_core" tests/test_core.cpp $CORE_SRC
 "$BUILD/test_core"
@@ -25,14 +25,14 @@ $CXX $CXXFLAGS -Iinclude -o "$BUILD/test_core" tests/test_core.cpp $CORE_SRC
 $CXX $CXXFLAGS -Iinclude -o "$BUILD/test_api" tests/test_api.cpp $CORE_SRC
 "$BUILD/test_api"
 
-echo "==> [3/6] index.html is in sync with the embedded dashboard"
+echo "==> [3/7] index.html is in sync with the embedded dashboard"
 tmp="$(mktemp)"
 sed -n '/^const char kEmbeddedPage\[\] = R"WEBPAGE($/,/^)WEBPAGE";$/p' src/web_server.cpp \
   | sed '1d;$d' > "$tmp"
 diff -u "$tmp" index.html
 rm -f "$tmp"
 
-echo "==> [4/6] live smoke test (local socket only; /api/state needs no vLLM)"
+echo "==> [4/7] live smoke test (local socket only; /api/state needs no vLLM)"
 PORT="${WEBUI_SMOKE_PORT:-8091}"
 export LAC_TOKEN_FILE="$BUILD/smoke-token"
 rm -f "$LAC_TOKEN_FILE"
@@ -76,7 +76,7 @@ kill "$srv" 2>/dev/null
 wait "$srv" 2>/dev/null || true
 trap - EXIT
 
-echo "==> [5/6] detached task e2e against a mock OpenAI server"
+echo "==> [5/7] detached task e2e against a mock OpenAI server"
 python3 tests/mock_openai_server.py > "$BUILD/mock.port" 2>"$BUILD/mock.log" &
 mock=$!
 trap 'kill "$mock" 2>/dev/null || true' EXIT
@@ -133,7 +133,7 @@ kill "$mock" 2>/dev/null || true
 wait "$mock" 2>/dev/null || true
 trap - EXIT
 
-echo "==> [6/6] shell submit with a key-protected mock: key file locally, serve API when a serve is up"
+echo "==> [6/7] shell submit with a key-protected mock: key file locally, serve API when a serve is up"
 KEY_VALUE="mock-key-$RANDOM$RANDOM"
 MOCK_REQUIRE_KEY="$KEY_VALUE" python3 tests/mock_openai_server.py > "$BUILD/mock2.port" 2>"$BUILD/mock2.log" &
 mock2=$!
@@ -194,5 +194,41 @@ pkill -f "local-agent-core task run .*--state-dir ${E2K}" 2>/dev/null || true
 kill "$mock2" 2>/dev/null || true
 wait "$mock2" 2>/dev/null || true
 trap - EXIT
+
+echo "==> [7/7] lac-daemon: idempotent start, stale pidfile, status, stop"
+D="$(pwd)/$BUILD/daemon"
+rm -rf "$D"
+mkdir -p "$D/models"
+printf '%s\n' '{"providers":{"hyperqwen":{"apiKey":"daemon-test-key-0123456789"}}}' > "$D/models/models.json"
+DPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+lacd() {
+  env -u LAC_TOKEN_FILE -u LAC_LLM_API_KEY_FILE LAC_HOME="$D/home" LAC_LIB="$D/lib" \
+    LAC_BIN="$(pwd)/$BUILD/local-agent-core" LAC_API_PORT="$DPORT" LAC_PI_MODELS="$D/models/models.json" \
+    LAC_LLM_URL="http://127.0.0.1:9/v1" LAC_STOP_WAIT=5 ./scripts/lac-daemon "$@"
+}
+trap 'lacd stop >/dev/null 2>&1 || true' EXIT
+set +e; lacd status >/dev/null; rc=$?; set -e
+test "$rc" = 3
+echo "$$" > "$D/home/lac-daemon.pid"
+lacd start | grep -q "started"
+grep -q "removed stale pidfile" "$D/home/logs/lac-daemon.log"
+pid1=$(cat "$D/home/lac-daemon.pid")
+lacd start | grep -q "already running (pid $pid1"
+lacd status | grep -q '"api":"v1"'
+test "$(stat -c %a "$D/home/api-token")" = 600
+test "$(stat -c %a "$D/home/llm-api-key")" = 600
+grep -qx "daemon-test-key-0123456789" "$D/home/llm-api-key"
+if grep -qs "daemon-test-key" "$D/home/logs/lac-daemon.log"; then echo "key leaked into daemon log"; exit 1; fi
+lacd restart | grep -q "started"
+pid2=$(cat "$D/home/lac-daemon.pid")
+test "$pid1" != "$pid2"
+if kill -0 "$pid1" 2>/dev/null; then echo "old serve still alive"; exit 1; fi
+test "$(pgrep -fc -- "--state-dir $D/home .*serve")" = 1
+lacd stop | grep -q "stopped"
+if kill -0 "$pid2" 2>/dev/null; then echo "old serve still alive"; exit 1; fi
+test ! -e "$D/home/lac-daemon.pid"
+lacd stop | grep -q "not running"
+trap - EXIT
+echo "  start/stop/restart/status ok"
 
 echo "verify: all offline checks passed"
