@@ -350,6 +350,15 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     std::string buf;
     std::string line_acc;
     std::string text;
+    std::size_t flushed = 0;
+    auto flush_usage = [&]() {
+        auto all = read_pi_session_usage(out.session_dir, wall_start_ms);
+        if (opts.on_usage && all.size() > flushed) {
+            for (std::size_t i = flushed; i < all.size(); ++i) opts.on_usage(all[i]);
+            flushed = all.size();
+        }
+        return all;
+    };
     auto start = std::chrono::steady_clock::now();
     bool timed_out = false;
     bool stopped = false;
@@ -405,6 +414,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
                 else break;
             }
         }
+        flush_usage();
         pid_t w = ::waitpid(pid, &status, WNOHANG);
         if (w == pid) exited = true;
         else if (timed_out) {
@@ -430,7 +440,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
 
     if (WIFEXITED(status)) out.exit_code = WEXITSTATUS(status);
     else if (WIFSIGNALED(status)) out.exit_code = 128 + WTERMSIG(status);
-    out.usages = read_pi_session_usage(out.session_dir, wall_start_ms);
+    out.usages = flush_usage();
     out.stopped = stopped;
     if (stopped) out.error = "canceled";
     else if (timed_out) out.error = out.error.empty() ? "pi timed out" : out.error;

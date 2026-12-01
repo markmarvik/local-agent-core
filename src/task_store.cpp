@@ -1,4 +1,6 @@
 #include "task_store.hpp"
+#include "cron.hpp"
+#include "git_work.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -224,15 +226,12 @@ std::string TaskStore::new_id(char prefix) {
     return id;
 }
 
-long long TaskStore::now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
-}
+long long TaskStore::now_ms() { return current_now_ms(); }
 
 WorkItem TaskStore::create(const std::string& title, const std::string& prompt,
                            const std::string& parent_id, bool require_approval,
-                           const std::string& cwd, const std::string& project) {
+                           const std::string& cwd, const std::string& project,
+                           const std::string& schedule_id) {
     std::lock_guard<std::recursive_mutex> lock(mu_);
     WorkItem item;
     item.id = new_id('t');
@@ -241,10 +240,18 @@ WorkItem TaskStore::create(const std::string& title, const std::string& prompt,
     item.parent_id = parent_id;
     item.cwd = cwd;
     item.project = project;
+    item.schedule_id = schedule_id;
     item.state = "queued";
     item.created_ms = now_ms();
     item.updated_ms = item.created_ms;
     item.require_approval = require_approval;
+    if (!cwd.empty()) {
+        GitBaseline b = capture_git_baseline(cwd);
+        if (b.is_repo) {
+            item.git_base_sha = b.sha;
+            item.git_dirty_at_start = b.dirty;
+        }
+    }
     std::filesystem::create_directories(task_dir(item.id));
     write_json_file(task_dir(item.id) + "/task.json", item_to_json(item));
     std::ofstream pr(task_dir(item.id) + "/prompt.txt");
@@ -603,6 +610,9 @@ Json TaskStore::item_to_json(const WorkItem& item) const {
     j.set("paused", item.paused);
     j.set("require_approval", item.require_approval);
     j.set("supervise", item.supervise);
+    j.set("schedule_id", item.schedule_id);
+    j.set("git_base_sha", item.git_base_sha);
+    j.set("git_dirty_at_start", item.git_dirty_at_start);
     j.set("usage_totals", totals_to_json(item.usage_totals));
     if (item.usage_last)
         j.set("usage_last", llm_usage_to_json(*item.usage_last));
@@ -658,6 +668,9 @@ WorkItem TaskStore::item_from_json(const Json& j) const {
     item.paused = j.at("paused").as_bool();
     item.require_approval = j.at("require_approval").as_bool();
     item.supervise = j.at("supervise").as_bool(false);
+    item.schedule_id = j.at("schedule_id").as_string();
+    item.git_base_sha = j.at("git_base_sha").as_string();
+    item.git_dirty_at_start = j.at("git_dirty_at_start").as_bool(false);
     if (j.contains("usage_totals"))
         item.usage_totals = totals_from_json(j.at("usage_totals"));
     if (j.contains("usage_last") && j.at("usage_last").is_object())
@@ -694,6 +707,10 @@ Json TaskStore::public_json(const WorkItem& item) const {
         j.set("project", nullptr);
     else
         j.set("project", item.project);
+    if (item.schedule_id.empty())
+        j.set("schedule_id", nullptr);
+    else
+        j.set("schedule_id", item.schedule_id);
     Json agents = Json::array();
     for (const auto& a : item.agents) {
         Json aj = Json::object();

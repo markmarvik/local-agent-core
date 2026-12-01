@@ -128,9 +128,13 @@ Idempotency-Key: <key>
   "api": "v1",
   "version": "1.0.0",
   "model": "Qwen3.8-27B",
-  "hyperqwen": { "ok": true, "url": "http://127.0.0.1:18020/v1" }
+  "hyperqwen": { "ok": true, "url": "http://127.0.0.1:18020/v1" },
+  "features": ["schedules", "diff", "rerun", "attachments"]
 }
 ```
+
+`features` lists only the capabilities this process actually supports, chosen
+from `schedules`, `diff`, `rerun`, and `attachments`.
 
 `model` is `null` and `hyperqwen.ok` is `false` when the server at
 `http://127.0.0.1:18020/v1` is unreachable. This process never starts,
@@ -152,6 +156,7 @@ Task model:
   "parent_id": null,
   "cwd": "/home/tux/projects/local-agent-core",
   "project": "local-agent-core",
+  "schedule_id": null,
   "agents": [
     { "id": "hos", "name": "Head of Staff", "role": "head_of_staff", "status": "active" },
     { "id": "research", "name": "Researcher", "role": "research", "status": "idle" },
@@ -205,6 +210,9 @@ Task model:
 - `supervise`, if true, runs the supervisor after every step (see Supervisor below). When omitted it defaults to `LAC_SUPERVISOR`; a non-boolean value is `422`. The task model includes `supervise`.
 - `cwd` is an optional working directory the harness (and later, Pi-driven sub-agents) should use.
 - `project` is an optional project or companion id. Both are stored and returned; they do not execute anything.
+- `files` is optional: `[{ "name", "mime", "data_b64" }]`, at most 16 files, 1 MB decoded each. Names are
+  limited to `A-Za-z0-9._-` and are written under the task folder at `attachments/<name>`.
+- `schedule_id` is set when a schedule fires the task, otherwise `null`.
 - Returns `201` and the task model (worker starts detached).
 
 ### Control verbs (POST, JSON object body; `{}` is allowed except approve/deny)
@@ -214,6 +222,61 @@ Task model:
 - `POST /api/v1/tasks/<id>/resume`
 - `POST /api/v1/tasks/<id>/approve` body: `{ "approval_id": "a0123456789abcdef" }`
 - `POST /api/v1/tasks/<id>/deny` body: `{ "approval_id": "a0123456789abcdef" }`
+- `POST /api/v1/tasks/<id>/rerun` body: `{}`. Returns `201` and a new task that reuses the original
+  prompt, title, cwd, project, and `require_approval`.
+
+### `GET /api/v1/tasks/<id>/diff`
+
+Returns the git change in the task's `cwd` since the task started:
+
+```json
+{
+  "base": "abc123...",
+  "files": [{ "path": "src/a.cpp", "status": "M", "additions": 3, "deletions": 1 }],
+  "patch": "diff --git a/src/a.cpp b/src/a.cpp\n...",
+  "truncated": false
+}
+```
+
+`base` is the `HEAD` sha recorded at start. `status` is `A`, `M`, `D`, or `R`. `patch` is a unified
+diff, truncated at 200000 characters when needed (`truncated` is then `true`). Git is run with
+`fork`/`execve`, never a shell. If `cwd` is missing or is not a git repository, the response is
+`422` `{ "error": "...", "code": "not_a_repository" }`.
+
+### Schedules
+
+Times are 5-field cron in the PC's local timezone. Missed runs are not caught up: a due schedule
+creates one normal task (with `schedule_id` set) and then advances to the next future occurrence.
+
+Schedule model `S`:
+
+```json
+{
+  "id": "s0123456789abcdef",
+  "title": "Morning",
+  "prompt": "do digest",
+  "cron": "0 10 * * *",
+  "cwd": "/path/or/null",
+  "enabled": true,
+  "require_approval": false,
+  "next_run_ms": 0,
+  "last_run_ms": null,
+  "last_task_id": null,
+  "last_state": null,
+  "created_ms": 0,
+  "updated_ms": 0
+}
+```
+
+`id` is `s` plus 7–39 characters in `[A-Za-z0-9_-]`. `cwd` may be `null`. `last_run_ms`,
+`last_task_id`, and `last_state` are `null` until the first run.
+
+- `GET /api/v1/schedules` returns `{ "schedules": [S] }`.
+- `POST /api/v1/schedules` body: `{ "title?", "prompt", "cron", "cwd?", "enabled?", "require_approval?" }`.
+  Returns `201` `S`. `prompt` and `cron` are required.
+- `POST /api/v1/schedules/<id>/update` with any subset of those fields, `/pause`, `/resume`, and
+  `/delete`, each with a JSON object body (`{}` is allowed), return `200` `S`.
+- Errors use `{ "error", "code" }` (`invalid_cron`, `invalid_request`, `not_found`, …).
 
 `approval.requested` events carry a stable `approval_id`. Approve/deny
 require that exact id; a stale or mismatched id returns `409`

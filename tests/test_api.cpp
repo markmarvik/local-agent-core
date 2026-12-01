@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -17,6 +19,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <optional>
@@ -25,6 +28,10 @@
 #include "api_auth.hpp"
 #include "api_v1.hpp"
 #include "cli.hpp"
+#include "cron.hpp"
+#include "git_work.hpp"
+#include "run_cmd.hpp"
+#include "schedule_store.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
@@ -2667,6 +2674,487 @@ static void test_supervisor_review_fixes() {
     CHECK(!cn.item.paused);
 }
 
+
+struct ClockGuard {
+    ~ClockGuard() { clear_now_ms_for_test(); }
+};
+
+struct TzGuardApi {
+    std::string old;
+    bool had = false;
+    TzGuardApi() {
+        if (const char* z = std::getenv("TZ")) {
+            had = true;
+            old = z;
+        }
+        setenv("TZ", "Europe/Budapest", 1);
+        tzset();
+    }
+    ~TzGuardApi() {
+        if (had)
+            setenv("TZ", old.c_str(), 1);
+        else
+            unsetenv("TZ");
+        tzset();
+    }
+};
+
+static long long local_ms_api(int y, int mon, int d, int h, int min, int isdst = -1) {
+    std::tm t{};
+    t.tm_year = y - 1900;
+    t.tm_mon = mon - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min = min;
+    t.tm_sec = 0;
+    t.tm_isdst = isdst;
+    time_t sec = mktime(&t);
+    CHECK(sec != static_cast<time_t>(-1));
+    return static_cast<long long>(sec) * 1000;
+}
+
+static void git_init_repo(const std::string& dir) {
+    std::filesystem::create_directories(dir);
+    std::vector<std::string> env = {"PATH=/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0", "HOME=" + dir,
+                                    "GIT_CONFIG_NOSYSTEM=1"};
+    auto run = [&](std::vector<std::string> args) {
+        auto r = run_cmd(args, dir, 8000, env);
+        CHECK_EQ(r.status, 0);
+        return r;
+    };
+    run({"/usr/bin/git", "-c", "init.defaultBranch=main", "init"});
+    run({"/usr/bin/git", "config", "user.email", "test@example.com"});
+    run({"/usr/bin/git", "config", "user.name", "test"});
+    {
+        std::ofstream(dir + "/note.txt") << "hello\n";
+    }
+    run({"/usr/bin/git", "add", "note.txt"});
+    run({"/usr/bin/git", "commit", "-m", "init"});
+}
+
+struct PitabEnv {
+    std::string dir;
+    std::string tok;
+    std::shared_ptr<TaskStore> store;
+    std::shared_ptr<ScheduleStore> schedules;
+    std::shared_ptr<MockTransport> mt;
+    std::shared_ptr<Agent> agent;
+    std::unique_ptr<WebServer> server;
+    std::vector<std::string> spawned;
+
+    PitabEnv() {
+        dir = tmpdir();
+        std::string tokpath = dir + "/api-token";
+        tok = load_or_create_api_token(tokpath);
+        store = std::make_shared<TaskStore>(dir);
+        schedules = std::make_shared<ScheduleStore>(dir);
+        mt = std::make_shared<MockTransport>();
+        LlmClient::Options o;
+        o.base_url = "http://127.0.0.1:9/v1";
+        auto llm = std::make_shared<LlmClient>(o, mt);
+        agent = std::make_shared<Agent>(llm);
+        WebOptions wopts;
+        wopts.bind = "127.0.0.1";
+        wopts.port = 0;
+        server = std::make_unique<WebServer>(wopts, agent);
+        ApiContext ctx;
+        ctx.store = store;
+        ctx.schedules = schedules;
+        ctx.agent = agent;
+        ctx.token = tok;
+        ctx.token_path = tokpath;
+        ctx.llm_url = o.base_url;
+        ctx.llm_opts = o;
+        ctx.transport = mt;
+        ctx.spawn = [this](const std::string& id) { spawned.push_back(id); };
+        server->set_api_context(ctx);
+    }
+    ~PitabEnv() { std::filesystem::remove_all(dir); }
+
+    HttpResponse call(const std::string& method, const std::string& path, const std::string& body = "{}") {
+        HttpRequest req;
+        req.method = method;
+        req.path = path;
+        req.headers.push_back({"authorization", "Bearer " + tok});
+        req.body = body;
+        return server->handle(req, true);
+    }
+};
+
+static void test_health_features_and_state() {
+    PitabEnv e;
+    auto r = e.call("GET", "/api/v1/health", "");
+    CHECK_EQ(r.status, 200);
+    Json health = Json::parse(r.body);
+    CHECK(health.at("features").is_array());
+    std::vector<std::string> got;
+    for (std::size_t i = 0; i < health.at("features").size(); ++i)
+        got.push_back(health.at("features").at(i).as_string());
+    CHECK(std::find(got.begin(), got.end(), "schedules") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "diff") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "rerun") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "attachments") != got.end());
+
+    r = e.call("GET", "/api/v1/state", "");
+    CHECK_EQ(r.status, 200);
+    Json st = Json::parse(r.body);
+    CHECK(st.at("tasks").is_array());
+    for (std::size_t i = 0; i < st.at("tasks").size(); ++i)
+        CHECK(st.at("tasks").at(i).at("name").as_string() != std::string("Daily digest"));
+}
+
+static void test_task_rerun() {
+    PitabEnv e;
+    auto r = e.call("POST", "/api/v1/tasks",
+                    "{\"title\":\"Sum\",\"prompt\":\"do it\",\"cwd\":\"/tmp/work\",\"project\":\"demo\","
+                    "\"require_approval\":true}");
+    CHECK_EQ(r.status, 201);
+    Json first = Json::parse(r.body);
+    std::string id = first.at("id").as_string();
+    CHECK(e.store->load(id)->prompt == "do it");
+    r = e.call("POST", "/api/v1/tasks/" + id + "/rerun", "{}");
+    CHECK_EQ(r.status, 201);
+    Json second = Json::parse(r.body);
+    CHECK(second.at("id").as_string() != id);
+    CHECK_EQ(second.at("title").as_string(), std::string("Sum"));
+    CHECK_EQ(second.at("cwd").as_string(), std::string("/tmp/work"));
+    CHECK_EQ(second.at("project").as_string(), std::string("demo"));
+    auto loaded = e.store->load(second.at("id").as_string());
+    CHECK(loaded.has_value());
+    CHECK_EQ(loaded->prompt, std::string("do it"));
+    CHECK(loaded->require_approval);
+    CHECK(second.at("id").as_string() != first.at("id").as_string());
+    r = e.call("POST", "/api/v1/tasks/tmissing1/rerun", "{}");
+    CHECK_EQ(r.status, 404);
+}
+
+static void test_task_diff() {
+    PitabEnv e;
+    std::string repo = e.dir + "/repo";
+    git_init_repo(repo);
+    auto head = run_cmd({"/usr/bin/git", "rev-parse", "HEAD"}, repo, 5000,
+                        {"PATH=/usr/bin:/bin", "HOME=" + repo, "GIT_TERMINAL_PROMPT=0"});
+    CHECK_EQ(head.status, 0);
+    std::string sha = head.out;
+    while (!sha.empty() && (sha.back() == '\n' || sha.back() == '\r')) sha.pop_back();
+
+    auto r = e.call("POST", "/api/v1/tasks",
+                    std::string("{\"prompt\":\"edit\",\"cwd\":\"") + repo + "\"}");
+    CHECK_EQ(r.status, 201);
+    std::string id = Json::parse(r.body).at("id").as_string();
+    auto item = e.store->load(id);
+    CHECK(item.has_value());
+    CHECK_EQ(item->git_base_sha, sha);
+    CHECK(!item->git_dirty_at_start);
+
+    std::ofstream(repo + "/note.txt", std::ios::app) << "world\n";
+    std::ofstream(repo + "/new.txt") << "added\n";
+    std::filesystem::remove(repo + "/note.txt");
+    // restore note then modify + add + rename path: rewrite a cleaner fixture
+    {
+        std::ofstream(repo + "/note.txt") << "hello\nchanged\n";
+    }
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    Json d = Json::parse(r.body);
+    CHECK_EQ(d.at("base").as_string(), sha);
+    CHECK(d.at("files").is_array());
+    CHECK(d.at("patch").is_string());
+    CHECK(d.at("truncated").is_bool());
+    bool saw_mod = false, saw_add = false;
+    for (std::size_t i = 0; i < d.at("files").size(); ++i) {
+        const Json& f = d.at("files").at(i);
+        if (f.at("path").as_string() == "note.txt") {
+            saw_mod = f.at("status").as_string() == "M";
+            CHECK(f.at("additions").as_int() >= 1);
+        }
+        if (f.at("path").as_string() == "new.txt") {
+            saw_add = f.at("status").as_string() == "A";
+        }
+    }
+    CHECK(saw_mod);
+    CHECK(saw_add);
+    CHECK(d.at("patch").as_string().find("changed") != std::string::npos);
+
+    std::filesystem::rename(repo + "/new.txt", repo + "/renamed.txt");
+    run_cmd({"/usr/bin/git", "add", "-A"}, repo, 5000,
+            {"PATH=/usr/bin:/bin", "HOME=" + repo, "GIT_TERMINAL_PROMPT=0"});
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    d = Json::parse(r.body);
+    bool saw_ren = false;
+    for (std::size_t i = 0; i < d.at("files").size(); ++i) {
+        const Json& f = d.at("files").at(i);
+        if (f.at("status").as_string() == "R" && f.at("path").as_string() == "renamed.txt") saw_ren = true;
+        if (f.at("path").as_string() == "renamed.txt" && f.at("status").as_string() == "A") saw_ren = true;
+    }
+    CHECK(saw_ren);
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"no repo\",\"cwd\":\"/tmp\"}");
+    CHECK_EQ(r.status, 201);
+    std::string bare = Json::parse(r.body).at("id").as_string();
+    r = e.call("GET", "/api/v1/tasks/" + bare + "/diff", "");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_a_repository"));
+    CHECK(Json::parse(r.body).contains("error"));
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"no cwd\"}");
+    CHECK_EQ(r.status, 201);
+    std::string nocwd = Json::parse(r.body).at("id").as_string();
+    r = e.call("GET", "/api/v1/tasks/" + nocwd + "/diff", "");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_a_repository"));
+
+    {
+        std::ofstream big(repo + "/big.txt");
+        for (int i = 0; i < 8000; ++i) big << "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    }
+    run_cmd({"/usr/bin/git", "add", "big.txt"}, repo, 8000,
+            {"PATH=/usr/bin:/bin", "HOME=" + repo, "GIT_TERMINAL_PROMPT=0"});
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    d = Json::parse(r.body);
+    if (!d.at("truncated").as_bool())
+        std::cerr << "diff patch size " << d.at("patch").as_string().size()
+                  << " files " << d.at("files").size() << "\n";
+    CHECK(d.at("truncated").as_bool());
+    CHECK(d.at("patch").as_string().size() <= 200000u);
+}
+
+static void test_schedules_crud_and_fire() {
+    TzGuardApi tz;
+    ClockGuard clock;
+    PitabEnv e;
+    auto r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 0u);
+
+    r = e.call("POST", "/api/v1/schedules", "{\"prompt\":\"go\",\"cron\":\"not-cron\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_cron"));
+
+    r = e.call("POST", "/api/v1/schedules", "{\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_request"));
+
+    long long t0 = local_ms_api(2026, 1, 15, 9, 0);
+    set_now_ms_for_test(t0);
+    r = e.call("POST", "/api/v1/schedules",
+               "{\"title\":\"Morning\",\"prompt\":\"do digest\",\"cron\":\"0 10 * * *\",\"cwd\":\"/tmp/work\","
+               "\"require_approval\":true}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    CHECK(ScheduleStore::valid_id(s.at("id").as_string()));
+    CHECK_EQ(s.at("title").as_string(), std::string("Morning"));
+    CHECK_EQ(s.at("prompt").as_string(), std::string("do digest"));
+    CHECK_EQ(s.at("cron").as_string(), std::string("0 10 * * *"));
+    CHECK_EQ(s.at("cwd").as_string(), std::string("/tmp/work"));
+    CHECK(s.at("enabled").as_bool());
+    CHECK(s.at("require_approval").as_bool());
+    CHECK_EQ(s.at("next_run_ms").as_int(), local_ms_api(2026, 1, 15, 10, 0));
+    CHECK(s.at("last_run_ms").is_null());
+    std::string sid = s.at("id").as_string();
+
+    r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 1u);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/update", "{\"title\":\"Updated\"}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("title").as_string(), std::string("Updated"));
+    CHECK_EQ(Json::parse(r.body).at("prompt").as_string(), std::string("do digest"));
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/pause", "{}");
+    CHECK_EQ(r.status, 200);
+    CHECK(!Json::parse(r.body).at("enabled").as_bool());
+    int fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 0), e.server ? nullptr : nullptr);
+    // use store fire with no spawn via schedules directly
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 0), {});
+    CHECK_EQ(fired, 0);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/resume", "{}");
+    CHECK_EQ(r.status, 200);
+    CHECK(Json::parse(r.body).at("enabled").as_bool());
+
+    set_now_ms_for_test(local_ms_api(2026, 1, 15, 9, 59));
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/update", "{\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 200);
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 9, 59), {});
+    CHECK_EQ(fired, 0);
+
+    std::vector<std::string> spawned;
+    auto spawn = [&](const std::string& id) { spawned.push_back(id); };
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 0), spawn);
+    CHECK_EQ(fired, 1);
+    CHECK_EQ(spawned.size(), 1u);
+    auto task = e.store->load(spawned[0]);
+    CHECK(task.has_value());
+    CHECK_EQ(task->prompt, std::string("do digest"));
+    CHECK_EQ(task->title, std::string("Updated"));
+    CHECK_EQ(task->cwd, std::string("/tmp/work"));
+    CHECK(task->require_approval);
+    CHECK_EQ(task->schedule_id, sid);
+    Json pub = e.store->public_json(*task);
+    CHECK_EQ(pub.at("schedule_id").as_string(), sid);
+
+    auto after = e.schedules->load(sid);
+    CHECK(after.has_value());
+    CHECK_EQ(after->last_task_id, spawned[0]);
+    CHECK_EQ(after->next_run_ms, local_ms_api(2026, 1, 16, 10, 0));
+
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 1), spawn);
+    CHECK_EQ(fired, 0);
+    CHECK_EQ(spawned.size(), 1u);
+
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 18, 10, 0), spawn);
+    CHECK_EQ(fired, 1);
+    CHECK_EQ(spawned.size(), 2u);
+    after = e.schedules->load(sid);
+    CHECK_EQ(after->next_run_ms, local_ms_api(2026, 1, 19, 10, 0));
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/delete", "{}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("id").as_string(), sid);
+    r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 0u);
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/pause", "{}");
+    CHECK_EQ(r.status, 404);
+
+    r = e.call("POST", "/api/v1/schedules/smissing/update", "{}");
+    CHECK_EQ(r.status, 404);
+}
+
+static void test_task_attachments() {
+    PitabEnv e;
+    auto r = e.call("POST", "/api/v1/tasks",
+                    "{\"prompt\":\"with file\",\"files\":[{\"name\":\"notes.txt\",\"mime\":\"text/plain\","
+                    "\"data_b64\":\"aGVsbG8=\"}]}");
+    CHECK_EQ(r.status, 201);
+    std::string id = Json::parse(r.body).at("id").as_string();
+    std::string path = e.store->task_dir(id) + "/attachments/notes.txt";
+    CHECK(std::filesystem::is_regular_file(path));
+    std::ifstream in(path);
+    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(body, std::string("hello"));
+
+    r = e.call("POST", "/api/v1/tasks",
+               "{\"prompt\":\"bad\",\"files\":[{\"name\":\"../x.txt\",\"data_b64\":\"aGVsbG8=\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    r = e.call("POST", "/api/v1/tasks",
+               "{\"prompt\":\"bad\",\"files\":[{\"name\":\"ok.txt\",\"data_b64\":\"@@@\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    std::string too_big(1024 * 1024 + 4, 'A');
+    // base64 of 1MB+1 will be larger; construct a slightly over-size decoded payload via raw length check
+    // Use a valid b64 that decodes over 1MB: 1MB+3 bytes of 'A' -> we'll skip generating huge string if too heavy
+    r = e.call("POST", "/api/v1/tasks",
+               std::string("{\"prompt\":\"big\",\"files\":[{\"name\":\"big.bin\",\"data_b64\":\"") +
+                   std::string((1024 * 1024 * 2) + 16, 'A') + "\"}]}");
+    CHECK(r.status == 413 || r.status == 422);
+}
+
+
+static void test_usage_updates_after_each_call() {
+    unset_model_env();
+    unsetenv("LAC_SUPERVISOR");
+    clear_pi_runner_for_test();
+    std::string dir = tmpdir();
+    std::filesystem::create_directories(dir + "/work");
+    std::string stub = dir + "/pi-live";
+    {
+        std::ofstream out(stub);
+        out << R"PY(#!/usr/bin/env python3
+import json, os, sys, time
+session = ""
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--session-dir" and i + 1 < len(args):
+        session = args[i + 1]
+os.makedirs(session, exist_ok=True)
+path = os.path.join(session, "live.jsonl")
+
+def now_ms():
+    return int(time.time() * 1000)
+
+def append(records, mode):
+    with open(path, mode) as f:
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+append([
+    {"type": "session", "version": 3, "id": "sess-live", "timestamp": "2026-12-01T00:00:00.000Z", "cwd": "/"},
+    {"type": "message", "message": {"role": "assistant", "timestamp": now_ms(), "model": "hyperqwen",
+     "responseId": "c1", "stopReason": "stop",
+     "usage": {"input": 1000, "output": 100, "cacheRead": 0, "totalTokens": 1100}}},
+], "w")
+time.sleep(1.5)
+append([
+    {"type": "message", "message": {"role": "assistant", "timestamp": now_ms(), "model": "hyperqwen",
+     "responseId": "c2", "stopReason": "stop",
+     "usage": {"input": 2000, "output": 200, "cacheRead": 0, "totalTokens": 2200}}},
+], "a")
+print(json.dumps({"type": "agent_settled", "aborted": False}))
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": "done"}}))
+)PY";
+    }
+    ::chmod(stub.c_str(), 0700);
+    setenv("LAC_PI_BIN", stub.c_str(), 1);
+    setenv("LAC_PI_TIMEOUT", "8000", 1);
+
+    TaskStore store(dir + "/state");
+    auto item = store.create("live-usage", "write a file", "", false, dir + "/work", "scratch");
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\","
+        "\\\"plan\\\":[{\\\"id\\\":\\\"code1\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"do it\\\"}]}\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":4,\"total_tokens\":20}}"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"all done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+
+    std::atomic<int> rc{-1};
+    std::thread worker([&] { rc.store(run_task_worker(store, item.id, lo, mt)); });
+
+    bool saw_plan = false, saw_first_pi = false, saw_second_pi = false;
+    for (int i = 0; i < 120; ++i) {
+        auto cur = store.load(item.id);
+        if (cur) {
+            Json pub = store.public_json(*cur);
+            const Json& tot = pub.at("usage").at("totals");
+            long long calls = tot.at("calls").as_int();
+            long long total = tot.at("total_tokens").as_int();
+            if (calls >= 1 && total >= 20) saw_plan = true;
+            if (cur->state == "running" && total >= 1120 && total < 3320) saw_first_pi = true;
+            if (total >= 3320) saw_second_pi = true;
+        }
+        if (rc.load() != -1 && saw_second_pi) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    worker.join();
+    CHECK_EQ(rc.load(), 0);
+    CHECK(saw_plan);
+    CHECK(saw_first_pi);
+    CHECK(saw_second_pi);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    Json pub = store.public_json(*done);
+    CHECK_EQ(pub.at("usage").at("totals").at("calls").as_int(), 4);
+    CHECK_EQ(pub.at("usage").at("totals").at("prompt_tokens").as_int(), 3026);
+    CHECK_EQ(pub.at("usage").at("totals").at("completion_tokens").as_int(), 306);
+    CHECK_EQ(pub.at("usage").at("totals").at("total_tokens").as_int(), 3332);
+    unsetenv("LAC_PI_BIN");
+    unsetenv("LAC_PI_TIMEOUT");
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
     test_model_check();
     test_model_unreachable();
@@ -2706,12 +3194,13 @@ int main() {
     test_supervisor_redirect_pause_stop();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
-    {
-        std::error_code ec;
-        std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";
-        for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec))
-            if (ent.path().filename().string().rfind(prefix, 0) == 0) std::filesystem::remove_all(ent.path(), ec);
-    }
+    test_health_features_and_state();
+    test_task_rerun();
+    test_task_diff();
+    test_schedules_crud_and_fire();
+    test_task_attachments();
+    test_usage_updates_after_each_call();
+
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;

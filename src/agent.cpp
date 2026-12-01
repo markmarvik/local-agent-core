@@ -55,12 +55,6 @@ Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg)
     subagents_.push_back({"Researcher", "research", "idle", 0});
     subagents_.push_back({"Coder", "code", "idle", 0});
     subagents_.push_back({"Writer", "writing", "idle", 0});
-
-    Task t;
-    t.id = next_task_id_++;
-    t.name = "Daily digest";
-    t.schedule = "daily";
-    tasks_.push_back(t);
 }
 
 std::string Agent::system_prompt() const {

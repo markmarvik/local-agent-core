@@ -1,6 +1,7 @@
 #include "harness.hpp"
 
 #include <map>
+#include <set>
 #include "task_runner.hpp"
 
 #include "agent.hpp"
@@ -699,6 +700,11 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     WorkItem probe = item;
                     return canceled(store, probe, g_worker_stop);
                 };
+                std::set<std::string> recorded_calls;
+                po.on_usage = [&](const LlmUsage& u) {
+                    if (!u.call_id.empty() && !recorded_calls.insert(u.call_id).second) return;
+                    record_turn_usage(store, item, u, step.id);
+                };
                 write_state(store, id, hst);
                 PiRunResult pr;
                 {
@@ -710,7 +716,10 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                         pr = pi(po);
                     }
                 }
-                for (auto& u : pr.usages) record_turn_usage(store, item, u, step.id);
+                for (auto& u : pr.usages) {
+                    if (!u.call_id.empty() && !recorded_calls.insert(u.call_id).second) continue;
+                    record_turn_usage(store, item, u, step.id);
+                }
                 bool halted = pr.stopped || canceled(store, item, g_worker_stop);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);
                 step_ok = pr.ok;

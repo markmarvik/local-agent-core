@@ -24,6 +24,7 @@
 #include "json.hpp"
 #include "llm_client.hpp"
 #include "task_runner.hpp"
+#include "schedule_store.hpp"
 #include "task_store.hpp"
 #include "web_server.hpp"
 
@@ -226,6 +227,7 @@ int run_server(const la::Cli& cli) {
     auto llm = std::make_shared<la::LlmClient>(opts, transport);
     auto agent = std::make_shared<la::Agent>(llm);
     auto store = std::make_shared<la::TaskStore>(cli.state_dir);
+    auto schedules = std::make_shared<la::ScheduleStore>(cli.state_dir);
 
     std::string token_path = la::token_path_from_env();
     std::string token;
@@ -264,6 +266,7 @@ int run_server(const la::Cli& cli) {
 
     la::ApiContext api;
     api.store = store;
+    api.schedules = schedules;
     api.agent = agent;
     api.token = token;
     api.token_path = token_path;
@@ -272,10 +275,11 @@ int run_server(const la::Cli& cli) {
     api.transport = transport;
     std::string exe = self_exe();
     la::Cli spawn_cli = cli;
-    api.spawn = [spawn_cli, exe](const std::string& id) {
+    auto spawn = [spawn_cli, exe](const std::string& id) {
         std::string err;
         la::spawn_task_worker(spawn_cli, id, exe, err);
     };
+    api.spawn = spawn;
     server.set_api_context(std::move(api));
 
     if (!server.start()) {
@@ -313,8 +317,15 @@ int run_server(const la::Cli& cli) {
     } else {
         std::cout << "[serve] Head of Staff API is loopback-only\n";
     }
-    while (!g_stop)
+    long long last_fire_ms = 0;
+    while (!g_stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        long long now = la::TaskStore::now_ms();
+        if (now - last_fire_ms >= 1000) {
+            last_fire_ms = now;
+            schedules->fire_due(*store, now, spawn);
+        }
+    }
     server.stop();
     la::remove_serve_endpoint(cli.state_dir, ::getpid());
     if (serve_lock_fd >= 0) ::close(serve_lock_fd);

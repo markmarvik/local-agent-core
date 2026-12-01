@@ -7,7 +7,7 @@ CXX="${CXX:-g++}"
 CXXFLAGS="-std=c++20 -O2 -Wall -Wextra -Werror -pthread"
 BUILD="build"
 CORE_SRC="src/json.cpp src/http.cpp src/llm_client.cpp src/agent.cpp src/web_server.cpp"
-CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp"
+CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp src/cron.cpp src/run_cmd.cpp src/git_work.cpp src/schedule_store.cpp"
 
 mkdir -p "$BUILD"
 export LAC_LLM_SLOT_DIR="$(pwd)/$BUILD/llm-slots"

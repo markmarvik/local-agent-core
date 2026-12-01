@@ -17,7 +17,11 @@ add_library(lac_core
   src/task_runner.cpp
   src/api_v1.cpp
   src/pi_invoker.cpp
-  src/harness.cpp)
+  src/harness.cpp
+  src/cron.cpp
+  src/run_cmd.cpp
+  src/git_work.cpp
+  src/schedule_store.cpp)
 target_include_directories(lac_core PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(lac_core PUBLIC Threads::Threads)

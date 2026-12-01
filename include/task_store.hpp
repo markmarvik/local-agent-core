@@ -65,6 +65,9 @@ struct WorkItem {
     bool paused = false;
     bool require_approval = false;
     bool supervise = false;
+    std::string schedule_id;
+    std::string git_base_sha;
+    bool git_dirty_at_start = false;
     UsageTotals usage_totals;
     std::optional<LlmUsage> usage_last;
     std::vector<std::pair<std::string, UsageTotals>> usage_by_subagent;
@@ -104,7 +107,7 @@ public:
 
     WorkItem create(const std::string& title, const std::string& prompt, const std::string& parent_id,
                     bool require_approval, const std::string& cwd = "",
-                    const std::string& project = "");
+                    const std::string& project = "", const std::string& schedule_id = "");
     std::optional<WorkItem> load(const std::string& id) const;
     void save(const WorkItem& item);
     TaskPage list(int limit, const std::string& cursor) const;

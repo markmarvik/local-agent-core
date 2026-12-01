@@ -16,6 +16,7 @@ struct PiRunOptions {
     std::string thinking;
     int timeout_ms = 0;
     std::function<bool()> should_stop;
+    std::function<void(const LlmUsage&)> on_usage;
 };
 
 struct PiRunResult {
