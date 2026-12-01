@@ -302,7 +302,7 @@ int run_server(const la::Cli& cli) {
         for (const auto& t : listed.tasks) {
             if (t.state != "running" && t.state != "queued" && t.state != "waiting_approval")
                 continue;
-            if (store->worker_running(t.id))
+            if (!la::prepare_respawn(*store, t))
                 continue;
             std::string err;
             la::spawn_task_worker(spawn_cli, t.id, exe, err);

@@ -532,12 +532,14 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
         item.started_ms = item.started_ms ? item.started_ms : TaskStore::now_ms();
         item.updated_ms = TaskStore::now_ms();
         item.pid = ::getpid();
+        item.pid_start = process_start_time(item.pid);
         store.save(item);
         Json st = Json::object();
         st.set("state", "running");
         store.append_event(id, "task.state", st);
     } else {
         item.pid = ::getpid();
+        item.pid_start = process_start_time(item.pid);
         item.updated_ms = TaskStore::now_ms();
         store.save(item);
         Json ev = Json::object();
@@ -705,6 +707,11 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     if (!u.call_id.empty() && !recorded_calls.insert(u.call_id).second) return;
                     record_turn_usage(store, item, u, step.id);
                 };
+                po.on_started = [&store, &item](long long pgid) {
+                    item.pi_pgid = pgid;
+                    item.pi_start = process_start_time(pgid);
+                    store.save(item);
+                };
                 write_state(store, id, hst);
                 PiRunResult pr;
                 {
@@ -716,6 +723,9 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                         pr = pi(po);
                     }
                 }
+                item.pi_pgid = 0;
+                item.pi_start = 0;
+                store.save(item);
                 for (auto& u : pr.usages) {
                     if (!u.call_id.empty() && !recorded_calls.insert(u.call_id).second) continue;
                     record_turn_usage(store, item, u, step.id);
