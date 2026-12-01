@@ -67,6 +67,14 @@ struct TurnResult {
     std::string reply;
     long long tokens_in = 0;
     long long tokens_out = 0;
+    LlmUsage usage;
+};
+
+struct CompactionRecord {
+    std::string agent;
+    long long before_tokens = 0;
+    long long after_tokens = 0;
+    long long index = 0;
 };
 
 // The "Head of Staff": owns the conversation, dispatches sub-agents,
@@ -76,7 +84,15 @@ public:
     static long long now_ms();
     static long long estimate_tokens(const std::string& text);
 
+    struct Config {
+        long long context_tokens = 163840;
+        std::string role_preamble;
+        long long compact_at = 0;
+        long long reply_reserve = 4096;
+    };
+
     explicit Agent(std::shared_ptr<LlmClient> llm, std::string name = "Head of Staff");
+    Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg);
 
     // Runs one conversation turn through the LLM. Throws LlmError on any
     // upstream problem (unreachable, busy, bad envelope).
@@ -87,8 +103,13 @@ public:
     Json events_json(long long since_id) const;
     long long last_event_id() const;
     const std::string& name() const { return name_; }
+    std::string system_prompt() const;
+    std::vector<LlmMessage> history_snapshot() const;
 
     void record_event(const std::string& type, const std::string& agent, const std::string& detail);
+    void compact_if_needed();
+    void compact_now();
+    std::vector<CompactionRecord> take_compactions();
 
     // Persistence: JSON snapshot of everything the web UI shows.
     Json export_state() const;
@@ -108,10 +129,13 @@ private:
     long long tokens_in_total_ = 0;
     long long tokens_out_total_ = 0;
     long long compactions_ = 0;
+    std::vector<CompactionRecord> pending_compactions_;
     long long next_event_id_ = 1;
     long long next_task_id_ = 1;
     long long created_ms_ = 0;
     int subagent_rr_ = 0;
+    Config cfg_;
+    long long estimate_history_tokens_locked() const;
 };
 
 }  // namespace la

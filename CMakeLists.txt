@@ -9,7 +9,15 @@ add_library(lac_core
   src/http.cpp
   src/llm_client.cpp
   src/agent.cpp
-  src/web_server.cpp)
+  src/web_server.cpp
+  src/model_check.cpp
+  src/api_auth.cpp
+  src/task_store.cpp
+  src/cli.cpp
+  src/task_runner.cpp
+  src/api_v1.cpp
+  src/pi_invoker.cpp
+  src/harness.cpp)
 target_include_directories(lac_core PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(lac_core PUBLIC Threads::Threads)
@@ -20,5 +28,9 @@ target_link_libraries(local-agent-core PRIVATE lac_core)
 add_executable(test_core tests/test_core.cpp)
 target_link_libraries(test_core PRIVATE lac_core)
 
+add_executable(test_api tests/test_api.cpp)
+target_link_libraries(test_api PRIVATE lac_core)
+
 enable_testing()
 add_test(NAME core COMMAND test_core)
+add_test(NAME api COMMAND test_api)

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${LAC_BIN:-$ROOT/build/local-agent-core}"
+CORE_SRC="src/json.cpp src/http.cpp src/llm_client.cpp src/agent.cpp src/web_server.cpp"
+CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp"
+
+build() {
+  mkdir -p "$ROOT/build"
+  # shellcheck disable=SC2086
+  (cd "$ROOT" && g++ -std=c++20 -O2 -Wall -Wextra -pthread -Iinclude -o "$BIN" $CORE_SRC src/main.cpp)
+}
+
+cmd="${1:-help}"
+if [ "$#" -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  build)
+    build
+    echo "built $BIN"
+    ;;
+  serve)
+    [ -x "$BIN" ] || build
+    exec "$BIN" serve "$@"
+    ;;
+  task)
+    [ -x "$BIN" ] || build
+    exec "$BIN" task "$@"
+    ;;
+  help|-h|--help)
+    [ -x "$BIN" ] || true
+    if [ -x "$BIN" ]; then exec "$BIN" --help; fi
+    echo "usage: lac build|serve|task ..."
+    ;;
+  *)
+    [ -x "$BIN" ] || build
+    exec "$BIN" "$cmd" "$@"
+    ;;
+esac

@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+LAC_HOME="${LAC_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/local-agent-core}"
+LAC_LIB="${LAC_LIB:-$HOME/.local/lib/local-agent-core}"
+BIN="${LAC_BIN:-$LAC_LIB/local-agent-core}"
+PORT="${LAC_API_PORT:-18090}"
+MODEL="${LAC_MODEL:-hyperqwen}"
+LLM_URL="${LAC_LLM_URL:-http://127.0.0.1:18020/v1}"
+TOKEN_FILE="${LAC_TOKEN_FILE:-$LAC_HOME/api-token}"
+PI_MODELS="${LAC_PI_MODELS:-$HOME/.pi/agent/models.json}"
+PI_PROVIDER="${LAC_PI_PROVIDER:-hyperqwen}"
+PIDFILE="$LAC_HOME/lac-daemon.pid"
+LOCKFILE="$LAC_HOME/lac-daemon.lock"
+LOGDIR="$LAC_HOME/logs"
+LOG="$LOGDIR/lac-daemon.log"
+LOG_MAX_BYTES="${LAC_LOG_MAX_BYTES:-10485760}"
+START_WAIT="${LAC_START_WAIT:-15}"
+STOP_WAIT="${LAC_STOP_WAIT:-15}"
+
+if [ -n "${LAC_LLM_API_KEY_FILE:-}" ]; then
+  KEY_FILE="$LAC_LLM_API_KEY_FILE"
+  KEY_FROM_PI=0
+else
+  KEY_FILE="$LAC_HOME/llm-api-key"
+  KEY_FROM_PI=1
+fi
+
+log() { printf '%s lac-daemon: %s\n' "$(date '+%F %T%z')" "$*" >>"$LOG"; }
+say() { printf 'lac-daemon: %s\n' "$*"; }
+
+prepare() {
+  mkdir -p "$LAC_HOME" "$LOGDIR"
+  chmod 700 "$LAC_HOME" "$LOGDIR"
+  touch "$LOG"
+  chmod 600 "$LOG"
+}
+
+ours() {
+  local pid="$1" arg0
+  [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] || return 1
+  arg0="$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | head -n1)"
+  [ "$arg0" = "$BIN" ] || return 1
+  tr '\0' '\n' <"/proc/$pid/cmdline" | grep -qx serve
+}
+
+read_pid() {
+  local pid=""
+  [ -f "$PIDFILE" ] && pid="$(tr -cd '0-9' <"$PIDFILE")"
+  if [ -n "$pid" ] && ours "$pid"; then
+    printf '%s\n' "$pid"
+    return 0
+  fi
+  if [ -f "$PIDFILE" ]; then
+    rm -f "$PIDFILE"
+    log "removed stale pidfile${pid:+ (pid $pid)}"
+  fi
+  return 1
+}
+
+port_busy() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null
+}
+
+health() {
+  [ -r "$TOKEN_FILE" ] || return 1
+  local tok
+  tok="$(tr -d '\r\n' <"$TOKEN_FILE")"
+  curl -fsS -m 3 -H @<(printf 'Authorization: Bearer %s\n' "$tok") \
+    "http://127.0.0.1:$PORT/api/v1/health" 2>/dev/null
+}
+
+refresh_key() {
+  [ "$KEY_FROM_PI" = 1 ] || return 0
+  if [ ! -r "$PI_MODELS" ]; then
+    log "no $PI_MODELS; HyperQwen calls go without a key"
+    return 0
+  fi
+  if ! python3 - "$PI_MODELS" "$PI_PROVIDER" "$KEY_FILE" <<'PY'
+import json, os, sys
+src, provider, dest = sys.argv[1:4]
+key = json.load(open(src, encoding="utf-8")).get("providers", {}).get(provider, {}).get("apiKey") or ""
+if not isinstance(key, str) or not key.strip() or key.startswith("!"):
+    sys.exit(3)
+key = key.strip()
+try:
+    if open(dest, encoding="utf-8").read().strip() == key and (os.stat(dest).st_mode & 0o077) == 0:
+        sys.exit(0)
+except OSError:
+    pass
+tmp = dest + ".tmp"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(key + "\n")
+os.replace(tmp, dest)
+PY
+  then
+    log "no usable $PI_PROVIDER apiKey in $PI_MODELS; HyperQwen calls go without a key"
+  fi
+}
+
+rotate_log() {
+  local size
+  size="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
+  if [ "$size" -gt "$LOG_MAX_BYTES" ]; then
+    mv -f "$LOG" "$LOG.1"
+    touch "$LOG"
+    chmod 600 "$LOG"
+  fi
+}
+
+do_start() {
+  local pid i
+  if pid="$(read_pid)"; then
+    say "already running (pid $pid, port $PORT)"
+    return 0
+  fi
+  if [ ! -x "$BIN" ]; then
+    say "binary missing: $BIN (run: lac-daemon install from a checkout)"
+    return 1
+  fi
+  if port_busy; then
+    say "port $PORT is in use by another process; not starting"
+    log "start refused: port $PORT busy"
+    return 1
+  fi
+  rotate_log
+  refresh_key
+  log "starting $BIN on 127.0.0.1:$PORT state=$LAC_HOME model=$MODEL"
+  (
+    exec 9>&-
+    cd "$LAC_HOME"
+    export LAC_TOKEN_FILE="$TOKEN_FILE" LAC_API_PORT="$PORT" LAC_MODEL="$MODEL"
+    [ -f "$KEY_FILE" ] && export LAC_LLM_API_KEY_FILE="$KEY_FILE"
+    unset LAC_LLM_API_KEY
+    exec setsid "$BIN" --state-dir "$LAC_HOME" --llm-url "$LLM_URL" --model "$MODEL" \
+      --port "$PORT" --bind 127.0.0.1 serve </dev/null >>"$LOG" 2>&1
+  ) &
+  pid=$!
+  printf '%s\n' "$pid" >"$PIDFILE"
+  for ((i = 0; i < START_WAIT * 4; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f "$PIDFILE"
+      log "serve exited during start"
+      say "failed to start; see $LOG"
+      return 1
+    fi
+    if health >/dev/null; then
+      log "started pid $pid"
+      say "started (pid $pid, port $PORT)"
+      return 0
+    fi
+    sleep 0.25
+  done
+  say "started pid $pid but health did not answer within ${START_WAIT}s; see $LOG"
+  return 1
+}
+
+do_stop() {
+  local pid i
+  if ! pid="$(read_pid)"; then
+    say "not running"
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((i = 0; i < STOP_WAIT * 4; i++)); do
+    ours "$pid" || break
+    sleep 0.25
+  done
+  if ours "$pid"; then
+    kill -KILL "$pid" 2>/dev/null || true
+    log "pid $pid did not stop on TERM; killed"
+  fi
+  rm -f "$PIDFILE"
+  log "stopped pid $pid"
+  say "stopped (pid $pid)"
+}
+
+do_status() {
+  local pid rev=""
+  [ -f "$LAC_LIB/REVISION" ] && rev="$(cat "$LAC_LIB/REVISION")"
+  if ! pid="$(read_pid)"; then
+    say "stopped${rev:+ (installed $rev)}"
+    return 3
+  fi
+  if body="$(health)"; then
+    say "running (pid $pid, 127.0.0.1:$PORT${rev:+, $rev}) health=$body"
+    return 0
+  fi
+  say "running (pid $pid) but health check failed"
+  return 1
+}
+
+do_install() {
+  local repo="${LAC_SRC:-}" ref="${1:-}" tmp="" src rev
+  if [ -z "$repo" ]; then
+    repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+    [ -f "$repo/CMakeLists.txt" ] || repo="$HOME/.local/src/local-agent-core"
+  fi
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { say "no local-agent-core git checkout at $repo (set LAC_SRC)"; return 1; }
+  src="$repo"
+  if [ -n "$ref" ]; then
+    git -C "$repo" fetch -q origin 2>/dev/null || say "fetch failed; using local refs"
+    git -C "$repo" rev-parse -q --verify "$ref^{commit}" >/dev/null \
+      || ref="origin/$ref"
+    git -C "$repo" rev-parse -q --verify "$ref^{commit}" >/dev/null || { say "unknown ref ${1}"; return 1; }
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/lac-install.XXXXXX")"
+    git -C "$repo" worktree add -q --detach "$tmp/src" "$ref"
+    src="$tmp/src"
+  fi
+  local out="$src/build-install"
+  if ! { cmake -S "$src" -B "$out" -DCMAKE_BUILD_TYPE=Release >/dev/null \
+         && cmake --build "$out" --target local-agent-core -j "$(nproc)" >/dev/null; }; then
+    [ -n "$tmp" ] && git -C "$repo" worktree remove --force "$tmp/src" && rm -rf "$tmp"
+    say "build failed"
+    return 1
+  fi
+  rev="$(git -C "$src" rev-parse --short HEAD)"
+  if [ -n "$(git -C "$src" status --porcelain --untracked-files=no 2>/dev/null)" ]; then rev="$rev-dirty"; fi
+  mkdir -p "$LAC_LIB" "$HOME/.local/bin"
+  install -m 755 "$out/local-agent-core" "$BIN.new"
+  mv -f "$BIN.new" "$BIN"
+  printf '%s\n' "$rev" >"$LAC_LIB/REVISION"
+  local self="$src/scripts/lac-daemon"
+  [ -f "$self" ] || self="$(readlink -f "$0")"
+  [ "$self" -ef "$HOME/.local/bin/lac-daemon" ] || install -m 755 "$self" "$HOME/.local/bin/lac-daemon.new"
+  [ ! -f "$HOME/.local/bin/lac-daemon.new" ] || mv -f "$HOME/.local/bin/lac-daemon.new" "$HOME/.local/bin/lac-daemon"
+  if [ -n "$tmp" ]; then
+    git -C "$repo" worktree remove --force "$tmp/src"
+    rm -rf "$tmp"
+  fi
+  say "installed $rev to $BIN and $HOME/.local/bin/lac-daemon (run: lac-daemon restart)"
+}
+
+with_lock() {
+  prepare
+  exec 9>>"$LOCKFILE"
+  flock -w 30 9 || { say "another lac-daemon command holds the lock"; return 1; }
+  "$@"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  start) with_lock do_start ;;
+  stop) with_lock do_stop ;;
+  restart) with_lock do_stop && do_start ;;
+  status) prepare; do_status ;;
+  install) shift; do_install "${1:-}" ;;
+  login) with_lock do_start >/dev/null 2>&1 || true ;;
+  *) echo "usage: lac-daemon start|stop|restart|status|install [ref]|login" >&2; exit 2 ;;
+esac

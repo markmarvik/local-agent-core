@@ -97,6 +97,7 @@ static std::shared_ptr<LlmClient> make_client(std::shared_ptr<MockTransport> m,
                                               const std::string& base = "http://127.0.0.1:18020/v1") {
     LlmClient::Options o;
     o.base_url = base;
+    o.model = "local";
     o.timeout_ms = 1000;
     return std::make_shared<LlmClient>(o, std::move(m));
 }
@@ -213,6 +214,21 @@ static void test_parse_request_body() {
     CHECK_EQ(r.path, std::string("/api/chat"));
     CHECK_EQ(r.body, body);
     CHECK_EQ(r.header("content-type").value_or(""), std::string("application/json"));
+}
+
+static void test_parse_request_body_too_large() {
+    std::string body(kMaxHttpBody + 1, 'x');
+    std::string raw = "POST /api/v1/tasks HTTP/1.1\r\nContent-Length: " + std::to_string(body.size()) +
+                      "\r\n\r\n" + body;
+    bool threw = false;
+    try {
+        parse_request(raw);
+    } catch (const HttpError& e) {
+        threw = true;
+        CHECK_EQ(e.status(), 413);
+        CHECK_EQ(e.code(), std::string("payload_too_large"));
+    }
+    CHECK(threw);
 }
 
 static void test_parse_request_errors() {
@@ -335,12 +351,13 @@ static void test_agent_turn_and_events() {
 static void test_agent_compaction() {
     auto m = make_mock();
     auto llm = make_client(m);
-    Agent agent(llm);
+    Agent::Config cfg;
+    cfg.compact_at = 80;
+    Agent agent(llm, "Head of Staff", cfg);
     for (int i = 0; i < 30; ++i)
         agent.run_turn("turn number " + std::to_string(i));
     Json st = agent.state_json();
     CHECK(st.at("context").at("compactions").as_int() >= 1);
-    // History must stay bounded after compaction.
     CHECK(st.at("context").at("messages").as_int() <= 24);
 }
 
@@ -457,6 +474,11 @@ static void test_web_events() {
     req.query = "";
     r = server.handle(req);
     CHECK(Json::parse(r.body).size() > arr.size());
+
+    req.query = "since=abc";
+    r = server.handle(req);
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_request"));
 }
 
 static void test_web_chat_ok() {
@@ -577,6 +599,7 @@ int main() {
     test_parse_request_basic();
     test_parse_request_body();
     test_parse_request_errors();
+    test_parse_request_body_too_large();
     test_llm_client_happy_path();
     test_llm_client_bad_response_shape_throws();
     test_llm_client_missing_choices_throws();

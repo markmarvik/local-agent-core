@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 
 
@@ -162,8 +163,8 @@ HttpRequest parse_request(const std::string& raw) {
     }
     if (!have_request_line) throw std::runtime_error("bad request: no request line");
 
-    if (body.size() > 10 * 1024 * 1024)
-        throw std::runtime_error("bad request: body too large");
+    if (body.size() > kMaxHttpBody)
+        throw HttpError(413, "payload_too_large", "request body too large");
     req.body = std::move(body);
     return req;
 }
@@ -176,6 +177,7 @@ const char* status_text(int status) {
     switch (status) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 413: return "Payload Too Large";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 500: return "Internal Server Error";
@@ -246,10 +248,10 @@ bool send_all(int fd, const std::string& data) {
     return true;
 }
 
-bool recv_some(int fd, char* buf, std::size_t cap) {
+bool recv_some(int fd, char* buf, std::size_t cap, std::size_t* n_out) {
     ssize_t n = ::recv(fd, buf, cap, 0);
-    if (n < 0) return false;
-    if (n == 0) return false;  // peer closed
+    if (n <= 0) return false;
+    *n_out = static_cast<std::size_t>(n);
     return true;
 }
 
@@ -263,16 +265,76 @@ std::optional<std::string> read_until_headers(int fd, int timeout_ms, std::strin
             return head.substr(pos + 4);
         }
         if (head.size() > 1024 * 1024) return std::nullopt;
-        if (!recv_some(fd, buf, sizeof(buf))) return std::nullopt;
-        head.append(buf, static_cast<std::size_t>(strnlen(buf, sizeof(buf))));
+        std::size_t n = 0;
+        if (!recv_some(fd, buf, sizeof(buf), &n)) return std::nullopt;
+        head.append(buf, n);
         (void)timeout_ms;
     }
 }
 
-std::optional<std::string> read_body(int fd, const std::string& leftover, const std::string& head) {
+}  // namespace
+
+int parse_status_line(const std::string& head) {
+    std::size_t eol = head.find("\r\n");
+    std::string status_line = eol == std::string::npos ? head : head.substr(0, eol);
+    std::size_t sp1 = status_line.find(' ');
+    std::size_t sp2 = status_line.rfind(' ');
+    if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 <= sp1 + 1)
+        return -1;
+    try {
+        return std::stoi(status_line.substr(sp1 + 1, sp2 - sp1 - 1));
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool stream_body(int fd, std::string buf, const std::string& head,
+                 const std::function<void(const char*, std::size_t)>& on_chunk,
+                 std::string& out) {
     std::string lower_head = head;
     std::transform(lower_head.begin(), lower_head.end(), lower_head.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    auto fill = [&]() -> bool {
+        char tmp[8192];
+        std::size_t n = 0;
+        if (!recv_some(fd, tmp, sizeof(tmp), &n)) return false;
+        buf.append(tmp, n);
+        return true;
+    };
+    auto emit = [&](const char* p, std::size_t n) {
+        if (n == 0) return;
+        out.append(p, n);
+        if (on_chunk) on_chunk(p, n);
+    };
+
+    if (lower_head.find("transfer-encoding: chunked") != std::string::npos) {
+        for (;;) {
+            std::size_t eol;
+            while ((eol = buf.find("\r\n")) == std::string::npos) {
+                if (!fill()) return false;
+            }
+            std::string size_line = trim(buf.substr(0, eol));
+            buf.erase(0, eol + 2);
+            unsigned long size = 0;
+            try {
+                size = std::stoul(size_line, nullptr, 16);
+            } catch (...) {
+                return false;
+            }
+            if (size == 0) {
+                while (buf.size() < 2) {
+                    if (!fill()) return false;
+                }
+                return true;
+            }
+            while (buf.size() < static_cast<std::size_t>(size) + 2) {
+                if (!fill()) return false;
+            }
+            emit(buf.data(), static_cast<std::size_t>(size));
+            buf.erase(0, static_cast<std::size_t>(size) + 2);
+        }
+    }
 
     auto find_header = [&](const char* name) -> std::optional<std::string> {
         std::size_t pos = lower_head.find(name);
@@ -283,73 +345,56 @@ std::optional<std::string> read_body(int fd, const std::string& leftover, const 
         return trim(lower_head.substr(start, end - start));
     };
 
-    std::string buf = leftover;  // unparsed buffer
-    auto fill = [&]() -> bool {
-        char tmp[8192];
-        if (!recv_some(fd, tmp, sizeof(tmp))) return false;
-        buf.append(tmp, static_cast<std::size_t>(strnlen(tmp, sizeof(tmp))));
-        return true;
-    };
-
-    if (lower_head.find("transfer-encoding: chunked") != std::string::npos) {
-        std::string acc;
-        for (;;) {
-            std::size_t eol;
-            while ((eol = buf.find("\r\n")) == std::string::npos) {
-                if (!fill()) return std::nullopt;
-            }
-            std::string size_line = trim(buf.substr(0, eol));
-            buf.erase(0, eol + 1);
-            unsigned long size = 0;
-            try {
-                size = std::stoul(size_line, nullptr, 16);
-            } catch (...) {
-                return std::nullopt;
-            }
-            if (size == 0) {
-                while (buf.size() < 2) {
-                    if (!fill()) return std::nullopt;
-                }
-                buf.erase(0, 2);
-                break;
-            }
-            while (buf.size() < static_cast<std::size_t>(size) + 2) {
-                if (!fill()) return std::nullopt;
-            }
-            acc.append(buf, 0, static_cast<std::size_t>(size));
-            buf.erase(0, static_cast<std::size_t>(size) + 2);
-        }
-        return acc;
-    }
-
     std::optional<std::string> len_str = find_header("content-length:");
     if (len_str) {
         std::size_t want;
         try {
             want = static_cast<std::size_t>(std::stoul(*len_str, nullptr, 10));
         } catch (...) {
-            return std::nullopt;
+            return false;
         }
-        while (buf.size() < want) {
-            if (!fill()) return std::nullopt;
+        std::size_t got = 0;
+        auto take = [&]() {
+            std::size_t n = std::min(buf.size(), want - got);
+            if (n) {
+                emit(buf.data(), n);
+                buf.erase(0, n);
+                got += n;
+            }
+        };
+        take();
+        while (got < want) {
+            if (!fill()) return false;
+            take();
         }
-        buf.resize(want);
-        return buf;
+        return true;
     }
 
+    if (!buf.empty()) emit(buf.data(), buf.size());
+    buf.clear();
     for (;;) {
-        if (!fill()) break;
+        char tmp[8192];
+        std::size_t n = 0;
+        if (!recv_some(fd, tmp, sizeof(tmp), &n)) break;
+        emit(tmp, n);
     }
-    return buf;
+    return true;
 }
-
-}  // namespace
 
 std::optional<UpstreamResponse> SocketTransport::request(
     const std::string& host, int port, const std::string& method,
     const std::string& path,
     const std::vector<std::pair<std::string, std::string>>& headers,
     const std::string& body) {
+    return request_stream(host, port, method, path, headers, body, {});
+}
+
+std::optional<UpstreamResponse> SocketTransport::request_stream(
+    const std::string& host, int port, const std::string& method,
+    const std::string& path,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::string& body,
+    const std::function<void(const char*, std::size_t)>& on_chunk) {
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -398,27 +443,20 @@ std::optional<UpstreamResponse> SocketTransport::request(
         return std::nullopt;
     }
 
-    std::optional<std::string> full_body = read_body(fd, *leftover, head);
-    ::close(fd);
-    if (!full_body) return std::nullopt;
-
-    // Parse status line.
-    std::size_t eol = head.find("\r\n");
-    std::string status_line = eol == std::string::npos ? head : head.substr(0, eol);
-    std::size_t sp1 = status_line.find(' ');
-    std::size_t sp2 = status_line.rfind(' ');
-    if (sp1 == std::string::npos || sp2 == std::string::npos || sp2 <= sp1 + 1)
-        return std::nullopt;
-    int status;
-    try {
-        status = std::stoi(status_line.substr(sp1 + 1, sp2 - sp1 - 1));
-    } catch (...) {
+    int status = parse_status_line(head);
+    if (status < 0) {
+        ::close(fd);
         return std::nullopt;
     }
 
+    std::string full;
+    bool ok = stream_body(fd, *leftover, head, on_chunk, full);
+    ::close(fd);
+    if (!ok && full.empty()) return std::nullopt;
+
     UpstreamResponse r;
     r.status = status;
-    r.body = std::move(*full_body);
+    r.body = std::move(full);
     return r;
 }
 
