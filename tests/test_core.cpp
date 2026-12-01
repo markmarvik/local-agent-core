@@ -97,6 +97,7 @@ static std::shared_ptr<LlmClient> make_client(std::shared_ptr<MockTransport> m,
                                               const std::string& base = "http://127.0.0.1:18020/v1") {
     LlmClient::Options o;
     o.base_url = base;
+    o.model = "local";
     o.timeout_ms = 1000;
     return std::make_shared<LlmClient>(o, std::move(m));
 }
@@ -335,12 +336,13 @@ static void test_agent_turn_and_events() {
 static void test_agent_compaction() {
     auto m = make_mock();
     auto llm = make_client(m);
-    Agent agent(llm);
+    Agent::Config cfg;
+    cfg.compact_at = 80;
+    Agent agent(llm, "Head of Staff", cfg);
     for (int i = 0; i < 30; ++i)
         agent.run_turn("turn number " + std::to_string(i));
     Json st = agent.state_json();
     CHECK(st.at("context").at("compactions").as_int() >= 1);
-    // History must stay bounded after compaction.
     CHECK(st.at("context").at("messages").as_int() <= 24);
 }
 

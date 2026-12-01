@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "agent.hpp"
+#include "api_v1.hpp"
 #include "http.hpp"
 
 namespace la {
@@ -36,11 +37,11 @@ public:
     int port() const { return opts_.port; }
     const std::string& address() const { return opts_.bind; }
 
-    // Routes one parsed request. Public so unit tests can exercise the
-    // handlers without opening a socket.
     HttpResponse handle(const HttpRequest& req);
+    HttpResponse handle(const HttpRequest& req, bool loopback);
 
     void set_state_sink(StateSink sink) { sink_ = std::move(sink); }
+    void set_api_context(ApiContext ctx) { api_ = std::move(ctx); api_enabled_ = true; }
 
     // The embedded single-page dashboard.
     static std::string_view embedded_page();
@@ -52,6 +53,8 @@ private:
     WebOptions opts_;
     std::shared_ptr<Agent> agent_;
     StateSink sink_;
+    ApiContext api_;
+    bool api_enabled_ = false;
     int listen_fd_ = -1;
     std::thread accept_thread_;
     std::atomic<bool> running_{false};

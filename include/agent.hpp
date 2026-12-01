@@ -76,7 +76,14 @@ public:
     static long long now_ms();
     static long long estimate_tokens(const std::string& text);
 
+    struct Config {
+        long long context_tokens = 60000;
+        long long compact_at = 0;
+        long long reply_reserve = 4096;
+    };
+
     explicit Agent(std::shared_ptr<LlmClient> llm, std::string name = "Head of Staff");
+    Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg);
 
     // Runs one conversation turn through the LLM. Throws LlmError on any
     // upstream problem (unreachable, busy, bad envelope).
@@ -112,6 +119,8 @@ private:
     long long next_task_id_ = 1;
     long long created_ms_ = 0;
     int subagent_rr_ = 0;
+    Config cfg_;
+    long long estimate_history_tokens_locked() const;
 };
 
 }  // namespace la

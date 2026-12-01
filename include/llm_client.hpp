@@ -34,7 +34,7 @@ class LlmClient {
 public:
     struct Options {
         std::string base_url = "http://127.0.0.1:18020/v1";
-        std::string model = "local";
+        std::string model;
         std::string api_key;  // optional; sent as "Authorization: Bearer <key>"
         int timeout_ms = 30000;
     };

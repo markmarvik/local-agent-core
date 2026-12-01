@@ -9,6 +9,7 @@ an `"error"` member — it never returns the raw body.
 
 ```bash
 ./scripts/verify.sh                      # compile + offline tests + smoke
+./scripts/lac serve
 ./build/local-agent-core --web --bind 0.0.0.0 --port 8080 --state-dir ./state
 ```
 
@@ -30,3 +31,47 @@ Without `--web` it runs a stdin REPL.
 ./build/test_core                        # unit tests only (mocked HttpTransport)
 cmake -B build-cmake && cmake --build build-cmake && ctest --test-dir build-cmake
 ```
+
+
+## Using from Grok Bot
+
+Grok Bot should use short, non-interactive commands. Long work is detached;
+poll `task status` until `state` is `done` or `failed`.
+
+```bash
+./scripts/lac build
+./scripts/lac serve                          # loopback API on 127.0.0.1:18090 (or $LAC_API_PORT)
+./scripts/lac task submit --prompt-file F    # prints compact JSON with id, returns immediately
+./scripts/lac task status <id>
+./scripts/lac task result <id>
+./scripts/lac task list
+./scripts/lac task cancel <id>
+```
+
+Equivalent binary:
+
+```bash
+./build/local-agent-core task submit --prompt-file F --state-dir ~/.local/share/local-agent-core
+./build/local-agent-core task status <id>
+./build/local-agent-core task result <id>
+```
+
+`--prompt-file -` or a piped stdin prompt is also accepted. The Head of Staff
+talks to HyperQwen at `http://127.0.0.1:18020/v1`. It confirms Qwen 3.8+
+from `/v1/models` metadata (`id`, `root`, `owned_by`, and other string
+fields), so aliases such as `hyperqwen` are accepted when the served root
+or metadata identifies a Qwen 3.8+ model. If metadata is insufficient,
+`LAC_MODEL` / `LAC_MODEL_ALLOWLIST` (comma-separated, plus a built-in
+`hyperqwen` entry) is the fallback. Context length is `max_model_len`
+from `/v1/models` when present, otherwise `60000` (override with
+`LAC_CONTEXT_LEN`). Compaction runs at about 70% of that window, minus
+room for the reply (`LAC_COMPACT_AT` overrides the threshold). If
+HyperQwen is down, submit still returns an id and the worker fails fast
+with a JSON `error` on status/result (non-zero exit on the worker only).
+This process does not start or configure HyperQwen. Set `LAC_LLM_API_KEY`
+when the server requires a bearer token; never print the key.
+
+The versioned API (`docs/plugin-api.md`) listens on `127.0.0.1:18090` and
+requires a bearer token from `~/.local/share/local-agent-core/api-token`
+(override with `LAC_TOKEN_FILE`). Do not print the token. Relay should
+proxy `/api/plugins/lac/*` to `http://127.0.0.1:18090/api/v1/*`.

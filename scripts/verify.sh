@@ -1,31 +1,39 @@
 #!/usr/bin/env bash
-# 100% offline verification: compile, unit tests, dashboard sync, local smoke.
+# Offline verification: compile, unit tests, dashboard sync, UI smoke, task e2e.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CXX="${CXX:-g++}"
-CXXFLAGS="-std=c++20 -O2 -Wall -Wextra -pthread"
+CXXFLAGS="-std=c++20 -O2 -Wall -Wextra -Werror -pthread"
 BUILD="build"
 CORE_SRC="src/json.cpp src/http.cpp src/llm_client.cpp src/agent.cpp src/web_server.cpp"
+CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp"
 
 mkdir -p "$BUILD"
 
-echo "==> [1/4] compile local-agent-core"
+echo "==> [1/5] compile local-agent-core"
+# shellcheck disable=SC2086
 $CXX $CXXFLAGS -Iinclude -o "$BUILD/local-agent-core" $CORE_SRC src/main.cpp
 
-echo "==> [2/4] compile + run offline unit tests (mocked HttpTransport, no vLLM)"
+echo "==> [2/5] compile + run offline unit tests (mocked HttpTransport, no vLLM)"
+# shellcheck disable=SC2086
 $CXX $CXXFLAGS -Iinclude -o "$BUILD/test_core" tests/test_core.cpp $CORE_SRC
 "$BUILD/test_core"
+# shellcheck disable=SC2086
+$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_api" tests/test_api.cpp $CORE_SRC
+"$BUILD/test_api"
 
-echo "==> [3/4] index.html is in sync with the embedded dashboard"
+echo "==> [3/5] index.html is in sync with the embedded dashboard"
 tmp="$(mktemp)"
 sed -n '/^const char kEmbeddedPage\[\] = R"WEBPAGE($/,/^)WEBPAGE";$/p' src/web_server.cpp \
   | sed '1d;$d' > "$tmp"
 diff -u "$tmp" index.html
 rm -f "$tmp"
 
-echo "==> [4/4] live smoke test (local socket only; /api/state needs no vLLM)"
+echo "==> [4/5] live smoke test (local socket only; /api/state needs no vLLM)"
 PORT="${WEBUI_SMOKE_PORT:-8091}"
+export LAC_TOKEN_FILE="$BUILD/smoke-token"
+rm -f "$LAC_TOKEN_FILE"
 "$BUILD/local-agent-core" --web --bind 127.0.0.1 --port "$PORT" \
   --state-dir "$BUILD/state-smoke" > "$BUILD/smoke.log" 2>&1 &
 srv=$!
@@ -52,8 +60,64 @@ curl -s "http://127.0.0.1:$PORT/api/events" \
 curl -s "http://127.0.0.1:$PORT/" | grep -q "Head of Staff" \
   && echo "  / dashboard OK"
 
+# v1 requires a bearer token; do not print it
+tok=$(python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); print(p.read_text().strip() if p.exists() else "")' "$LAC_TOKEN_FILE")
+code=$(curl -s -o /tmp/lac-health-unauth.json -w "%{http_code}" "http://127.0.0.1:$PORT/api/v1/health")
+test "$code" = "401"
+echo "  /api/v1/health 401 without token OK"
+if [ -n "$tok" ]; then
+  curl -sf -H "Authorization: Bearer $tok" "http://127.0.0.1:$PORT/api/v1/health" \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["api"]=="v1"; print("  /api/v1/health OK")'
+fi
+
 kill "$srv" 2>/dev/null
 wait "$srv" 2>/dev/null || true
+trap - EXIT
+
+echo "==> [5/5] detached task e2e against a mock OpenAI server"
+python3 tests/mock_openai_server.py > "$BUILD/mock.port" 2>"$BUILD/mock.log" &
+mock=$!
+trap 'kill "$mock" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  if [ -s "$BUILD/mock.port" ]; then break; fi
+  sleep 0.05
+done
+MOCK_PORT=$(tr -d "[:space:]" < "$BUILD/mock.port")
+test -n "$MOCK_PORT"
+export LLM="http://127.0.0.1:${MOCK_PORT}/v1"
+E2E="$BUILD/e2e-state"
+rm -rf "$E2E"
+mkdir -p "$E2E"
+
+"$BUILD/local-agent-core" task submit --prompt-file /dev/stdin \
+  --title e2e --state-dir "$E2E" --llm-url "$LLM" --timeout 5000 <<'PROMPT' > "$BUILD/e2e-submit.json"
+say ok
+PROMPT
+python3 - <<PY
+import json,sys,time,subprocess,os
+from pathlib import Path
+sub=json.loads(Path("build/e2e-submit.json").read_text())
+assert "id" in sub, sub
+tid=sub["id"]
+print("  submit OK:", tid)
+bin="build/local-agent-core"
+state="build/e2e-state"
+url=os.environ["LLM"]
+item=None
+for _ in range(80):
+    raw=subprocess.check_output([bin,"task","status",tid,"--state-dir",state,"--llm-url",url], text=True)
+    item=json.loads(raw)
+    if item["state"] in ("done","failed","canceled"):
+        break
+    time.sleep(0.1)
+assert item and item["state"]=="done", item
+res=json.loads(subprocess.check_output([bin,"task","result",tid,"--state-dir",state,"--llm-url",url], text=True))
+assert res.get("result")=="E2E_OK" or res.get("summary")=="E2E_OK", res
+print("  status/result OK:", res["state"])
+PY
+
+kill "$mock" 2>/dev/null || true
+wait "$mock" 2>/dev/null || true
 trap - EXIT
 
 echo "verify: all offline checks passed"

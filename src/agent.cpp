@@ -1,11 +1,11 @@
 #include "agent.hpp"
+#include "model_check.hpp"
 
 #include <algorithm>
 
 namespace la {
 
 namespace {
-constexpr int kHistoryLimit = 24;
 constexpr int kKeepRecent = 12;
 
 std::string truncate(const std::string& s, std::size_t n) {
@@ -24,8 +24,17 @@ long long Agent::estimate_tokens(const std::string& text) {
     return std::max(1LL, static_cast<long long>(text.size()) / 4);
 }
 
+long long Agent::estimate_history_tokens_locked() const {
+    long long n = 0;
+    for (const auto& m : history_) n += estimate_tokens(m.content);
+    return n;
+}
+
 Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name)
-    : llm_(std::move(llm)), name_(std::move(name)), created_ms_(now_ms()) {
+    : Agent(std::move(llm), std::move(name), Config()) {}
+
+Agent::Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg)
+    : llm_(std::move(llm)), name_(std::move(name)), created_ms_(now_ms()), cfg_(cfg) {
     history_.push_back({"system",
         "You are the Head of Staff, a local orchestrating agent. You coordinate "
         "sub-agents (research, code, writing), keep the context lean, and answer "
@@ -78,7 +87,8 @@ TurnResult Agent::run_turn(const std::string& prompt) {
     sa.turns++;
     sa.status = "done";
 
-    if (static_cast<int>(history_.size()) > kHistoryLimit)
+    long long threshold = compact_threshold(cfg_.context_tokens, cfg_.compact_at, cfg_.reply_reserve);
+    if (estimate_history_tokens_locked() >= threshold)
         compact_history_locked();
 
     return result;
@@ -95,7 +105,8 @@ void Agent::compact_history_locked() {
     history_ = std::move(kept);
     compactions_++;
     record_event("compaction", name_, "context compacted (compaction #" +
-                  std::to_string(compactions_) + ")");
+                  std::to_string(compactions_) + ", kept " +
+                  std::to_string(history_.size()) + " messages)");
 }
 
 void Agent::record_event(const std::string& type, const std::string& agent, const std::string& detail) {

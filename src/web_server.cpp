@@ -414,9 +414,32 @@ void WebServer::handle_conn(int fd) {
     HttpResponse resp;
     try {
         HttpRequest req = parse_request(raw);
-        resp = handle(req);
+        sockaddr_in peer{};
+        socklen_t plen = sizeof(peer);
+        bool loopback = true;
+        if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &plen) == 0) {
+            char ip[INET_ADDRSTRLEN] = {};
+            ::inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+            std::string ips(ip);
+            loopback = (ips == "127.0.0.1");
+        }
+        if (api_enabled_ && is_sse_path(req.method, req.path)) {
+            if (!loopback) {
+                resp = api_error(403, "forbidden", "API is loopback-only");
+            } else {
+                stream_sse(fd, req, api_, running_);
+                ::shutdown(fd, SHUT_RDWR);
+                ::close(fd);
+                return;
+            }
+        } else {
+            resp = handle(req, loopback);
+        }
     } catch (const std::exception& e) {
-        resp = HttpResponse::json(400, Json::object().set("error", e.what()).dump());
+        Json j = Json::object();
+        j.set("error", e.what());
+        j.set("code", "invalid_request");
+        resp = HttpResponse::json(400, j.dump());
     }
 
     std::string out = resp.render();
@@ -431,7 +454,19 @@ void WebServer::handle_conn(int fd) {
 }
 
 HttpResponse WebServer::handle(const HttpRequest& req) {
+    return handle(req, true);
+}
+
+HttpResponse WebServer::handle(const HttpRequest& req, bool loopback) {
     const std::string& path = req.path;
+
+    if (is_api_v1_path(path)) {
+        if (!loopback)
+            return api_error(403, "forbidden", "API is loopback-only");
+        if (!api_enabled_)
+            return api_error(503, "unavailable", "API is not configured");
+        return handle_v1(req, api_);
+    }
 
     if (req.method == "GET" && (path == "/" || path == "/index.html")) {
         if (!opts_.index_path.empty()) {
