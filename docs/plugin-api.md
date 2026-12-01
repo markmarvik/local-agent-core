@@ -379,23 +379,40 @@ The supervisor has no tools. Its reply is parsed into a closed set of
 decisions, and anything else becomes `pause`:
 
 - `continue`: go on to the next step.
-- `retry`: run the same step again, with the supervisor's `guidance`
-  appended to that step's prompt for the retry only. Retries are capped per
-  step (`LAC_SUPERVISOR_MAX_RETRIES`, default 2). A retry past the cap
-  becomes `pause`.
-- `redirect`: replace the remaining plan with at most 8 new steps
-  (`research`, `code` or `write`).
+- `retry`: run the same step again. The step's role and instructions stay
+  the same; the supervisor's `guidance` (at most 500 characters) is appended
+  for that retry only, framed as a note that cannot add work. Retries are
+  capped per step (`LAC_SUPERVISOR_MAX_RETRIES`, default 2). A retry past
+  the cap becomes `pause`.
+- `redirect`: drop or reorder the remaining steps. `plan` is a list of
+  remaining step ids (`["c","b"]`). Redirect can never add a step, change a
+  step's role, or change its instructions; a plan with new steps, prompts,
+  roles or unknown ids becomes `pause`, and so does an empty plan.
+  Redirects are capped per task (`LAC_SUPERVISOR_MAX_REDIRECTS`, default
+  2), and one past the cap becomes `pause`.
 - `pause`: keep the step's result and pause the task with the normal pause
   flag. `POST /api/v1/tasks/<id>/resume` continues with the next step.
 - `stop`: end the task as `canceled` with error `stopped by supervisor`.
 
-Capability limit: the supervisor can only continue, retry, redirect, pause
-or stop. Guidance or redirected prompts that ask to delete, remove with
-`rm`, push, send, email, publish, deploy, merge, buy, pay, spend or
-transfer are refused and become `pause` with reason `capability limit:
-...`. The same happens with an unknown decision, missing guidance, a bad
-role or an oversized plan. If the supervisor call fails, the result is
-also `pause`.
+Capability limit: the supervisor has no tools and can only continue,
+retry, redirect, pause or stop. The hard limits are structural: it cannot
+add steps, change roles or instructions, or run anything itself.
+In addition, retry guidance that mentions deleting, `rm`, pushing,
+sending, email, publishing, deploying, merging, buying, paying, spending or
+transferring becomes `pause` with reason `capability limit: ...`. This word
+list is a best-effort denylist, not a security boundary. An unknown
+decision, missing guidance or malformed output also becomes `pause`. If the
+supervisor call fails, the result is `pause`, and the failed call still
+emits `llm.usage` with `subagent_id` `supervisor`. If the worker is
+canceled or stopped during the supervisor call, the task halts the same
+way as any other cancel, without pausing.
+
+Failed steps: with `supervise` on, a Pi step that fails or times out goes
+to the supervisor instead of failing the task right away. `retry`
+reruns it. `pause` keeps the step, and resume reruns it. `stop` ends the
+task as `canceled`. `continue` or `redirect` after a failed step fails the
+task with the step's error. A canceled Pi step never reaches the
+supervisor.
 
 Each pass emits one `llm.usage` with `subagent_id` `supervisor` and one
 `supervisor.decision` event:
@@ -466,6 +483,7 @@ Environment (never print secret values):
 - `LAC_LLM_TIMEOUT_MS` — upstream read timeout (default 600000)
 - `LAC_SUPERVISOR` — supervise tasks by default (`1`/`true`)
 - `LAC_SUPERVISOR_MAX_RETRIES` — retries per step before pausing (default 2)
+- `LAC_SUPERVISOR_MAX_REDIRECTS` — redirects per task before pausing (default 2)
 - `LAC_SUPERVISOR_CONTEXT` — supervisor context budget in tokens (default 30000)
 - `LAC_MAX_CONCURRENT_LLM` — concurrent model calls (default 1)
 - `LAC_LLM_SLOT_DIR` — semaphore slot directory

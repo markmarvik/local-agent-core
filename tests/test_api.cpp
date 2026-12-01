@@ -2283,8 +2283,20 @@ struct SupRun {
     bool any_tools = false;
 };
 
+struct SupTransport : MockTransport {
+    std::function<void(const std::string&)> on_body;
+    std::optional<UpstreamResponse> request(
+        const std::string& host, int port, const std::string& method, const std::string& path,
+        const std::vector<std::pair<std::string, std::string>>& headers, const std::string& body) override {
+        if (on_body) on_body(body);
+        return MockTransport::request(host, port, method, path, headers, body);
+    }
+};
+
 static SupRun run_supervised(const std::string& plan_json, const std::vector<std::string>& sup_contents,
-                             bool supervise = true) {
+                             bool supervise = true, int pi_failures = 0,
+                             std::function<void(const std::string& body, const std::string& dir,
+                                                const std::string& id)> hook = {}) {
     unset_model_env();
     std::string dir = tmpdir();
     TaskStore store(dir);
@@ -2301,17 +2313,27 @@ static SupRun run_supervised(const std::string& plan_json, const std::vector<std
             out.pi_prompts.push_back(o.prompt);
         }
         PiRunResult r;
+        r.session_dir = o.session_dir;
+        if (pi_failures > 0) {
+            --pi_failures;
+            r.exit_code = 1;
+            r.error = "pi exited with code 1";
+            return r;
+        }
         r.ok = true;
         r.settled = true;
         r.exit_code = 0;
         r.text = "did: " + o.prompt.substr(0, 6);
-        r.session_dir = o.session_dir;
         return r;
     });
-    auto mt = std::make_shared<MockTransport>();
+    auto mt = std::make_shared<SupTransport>();
+    if (hook) mt->on_body = [&, id = item.id](const std::string& b) { hook(b, dir, id); };
     mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
     mt->queue.push_back({200, chat_reply(plan_json)});
-    for (const auto& c : sup_contents) mt->queue.push_back({200, chat_reply(c)});
+    for (const auto& c : sup_contents) {
+        if (c == "HTTP500") mt->queue.push_back({500, R"({"error":"boom"})"});
+        else mt->queue.push_back({200, chat_reply(c)});
+    }
     mt->queue.push_back({200, chat_reply("final summary")});
     std::atomic<bool> finished{false};
     std::atomic<int> resumes{0};
@@ -2360,6 +2382,15 @@ static int sup_usage_count(const SupRun& r) {
 static const char* kTwoStepPlan =
     R"({"summary":"s","plan":[{"id":"a","role":"code","prompt":"step a"},{"id":"b","role":"code","prompt":"step b"}]})";
 
+static const char* kThreeStepPlan =
+    R"({"summary":"s","plan":[{"id":"a","role":"code","prompt":"step a"},{"id":"b","role":"code","prompt":"step b"},{"id":"c","role":"code","prompt":"step c"}]})";
+
+static std::vector<std::string> step_heads(const SupRun& r) {
+    std::vector<std::string> out;
+    for (const auto& p : r.pi_prompts) out.push_back(p.substr(0, 6));
+    return out;
+}
+
 static void test_supervisor_parse() {
     auto d = parse_supervisor_decision(R"({"decision":"continue","reason":"looks good"})");
     CHECK_EQ(d.decision, std::string("continue"));
@@ -2367,9 +2398,18 @@ static void test_supervisor_parse() {
     d = parse_supervisor_decision("```json\n{\"decision\":\"retry\",\"reason\":\"tests fail\",\"guidance\":\"fix the off-by-one\"}\n```");
     CHECK_EQ(d.decision, std::string("retry"));
     CHECK_EQ(d.guidance, std::string("fix the off-by-one"));
-    d = parse_supervisor_decision(R"({"decision":"redirect","reason":"r","plan":[{"id":"c","role":"code","prompt":"step c"}]})");
+    d = parse_supervisor_decision(R"({"decision":"redirect","reason":"r","plan":["c",{"id":"b"}]})");
     CHECK_EQ(d.decision, std::string("redirect"));
-    CHECK_EQ(d.plan.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(d.plan.size(), static_cast<std::size_t>(2));
+    d = parse_supervisor_decision(R"({"decision":"redirect","reason":"r","plan":[{"id":"c","role":"code","prompt":"step c"}]})");
+    CHECK_EQ(d.decision, std::string("pause"));
+    CHECK(d.reason.find("capability") != std::string::npos);
+    d = parse_supervisor_decision(R"({"decision":"redirect","reason":"r","plan":[]})");
+    CHECK_EQ(d.decision, std::string("pause"));
+    CHECK(d.reason.find("empty") != std::string::npos);
+    CHECK_EQ(parse_supervisor_decision(R"({"decision":"redirect","reason":"r","plan":["../x"]})").decision, std::string("pause"));
+    CHECK_EQ(parse_supervisor_decision(R"({"decision":"redirect","reason":"r","plan":["c","c"]})").decision, std::string("pause"));
+    CHECK_EQ(parse_supervisor_decision(std::string(R"({"decision":"retry","reason":"r","guidance":")") + std::string(600, 'g') + "\"}").decision, std::string("pause"));
     CHECK_EQ(parse_supervisor_decision("all good, carry on").decision, std::string("pause"));
     CHECK_EQ(parse_supervisor_decision(R"({"decision":"delete","reason":"x"})").decision, std::string("pause"));
     CHECK_EQ(parse_supervisor_decision(R"({"decision":"retry","reason":"x"})").decision, std::string("pause"));
@@ -2477,8 +2517,8 @@ static void test_supervisor_retry_cap() {
 }
 
 static void test_supervisor_redirect_pause_stop() {
-    auto rd = run_supervised(kTwoStepPlan, {
-        R"({"decision":"redirect","reason":"b is wrong","plan":[{"id":"c","role":"code","prompt":"step c"}]})",
+    auto rd = run_supervised(kThreeStepPlan, {
+        R"({"decision":"redirect","reason":"b is not needed","plan":["c"]})",
         R"({"decision":"continue","reason":"ok"})"});
     CHECK_EQ(rd.item.state, std::string("done"));
     CHECK_EQ(rd.pi_prompts.size(), static_cast<std::size_t>(2));
@@ -2531,6 +2571,102 @@ static void test_supervisor_malformed_and_capability() {
     CHECK(!cap.any_tools);
 }
 
+static void test_supervisor_review_fixes() {
+    auto rf = run_supervised(kTwoStepPlan, {
+        R"({"decision":"retry","reason":"build failed","guidance":"fix the missing include"})",
+        R"({"decision":"continue","reason":"ok"})",
+        R"({"decision":"continue","reason":"ok"})"}, true, 1);
+    CHECK_EQ(rf.item.state, std::string("done"));
+    CHECK(step_heads(rf) == std::vector<std::string>({"step a", "step a", "step b"}));
+    CHECK(rf.pi_prompts.size() == 3 && rf.pi_prompts[1].find("It cannot add work") != std::string::npos);
+    auto rfd = sup_decisions(rf);
+    CHECK(!rfd.empty() && rfd[0].at("decision").as_string() == "retry");
+
+    auto fc = run_supervised(kTwoStepPlan, {R"({"decision":"continue","reason":"fine"})"}, true, 1);
+    CHECK_EQ(fc.item.state, std::string("failed"));
+    CHECK_EQ(fc.item.error, std::string("pi exited with code 1"));
+    CHECK_EQ(fc.pi_prompts.size(), static_cast<std::size_t>(1));
+
+    auto fu = run_supervised(kTwoStepPlan, {}, false, 1);
+    CHECK_EQ(fu.item.state, std::string("failed"));
+    CHECK(sup_decisions(fu).empty());
+
+    auto nw = run_supervised(kThreeStepPlan, {
+        R"({"decision":"redirect","reason":"x","plan":[{"id":"z","role":"code","prompt":"write a deploy script"}]})",
+        R"({"decision":"continue","reason":"ok"})",
+        R"({"decision":"continue","reason":"ok"})"});
+    auto nwd = sup_decisions(nw);
+    CHECK(!nwd.empty() && nwd[0].at("decision").as_string() == "pause");
+    CHECK(!nwd.empty() && nwd[0].at("reason").as_string().find("capability") != std::string::npos);
+    CHECK(step_heads(nw) == std::vector<std::string>({"step a", "step b", "step c"}));
+
+    auto uk = run_supervised(kThreeStepPlan, {
+        R"({"decision":"redirect","reason":"x","plan":["zzz"]})",
+        R"({"decision":"continue","reason":"ok"})",
+        R"({"decision":"continue","reason":"ok"})"});
+    auto ukd = sup_decisions(uk);
+    CHECK(!ukd.empty() && ukd[0].at("reason").as_string().find("capability") != std::string::npos);
+
+    auto em = run_supervised(kTwoStepPlan, {
+        R"({"decision":"redirect","reason":"x","plan":[]})",
+        R"({"decision":"continue","reason":"ok"})"});
+    auto emd = sup_decisions(em);
+    CHECK(!emd.empty() && emd[0].at("decision").as_string() == "pause");
+    CHECK_EQ(em.item.state, std::string("done"));
+
+    setenv("LAC_SUPERVISOR_MAX_REDIRECTS", "1", 1);
+    CHECK_EQ(supervisor_max_redirects(), 1);
+    auto rc = run_supervised(kThreeStepPlan, {
+        R"({"decision":"redirect","reason":"c first","plan":["c","b"]})",
+        R"({"decision":"redirect","reason":"again","plan":["b"]})",
+        R"({"decision":"continue","reason":"ok"})"});
+    unsetenv("LAC_SUPERVISOR_MAX_REDIRECTS");
+    CHECK_EQ(supervisor_max_redirects(), 2);
+    auto rcd = sup_decisions(rc);
+    CHECK_EQ(rcd.size(), static_cast<std::size_t>(3));
+    if (rcd.size() == 3) {
+        CHECK_EQ(rcd[0].at("decision").as_string(), std::string("redirect"));
+        CHECK_EQ(rcd[1].at("decision").as_string(), std::string("pause"));
+        CHECK(rcd[1].at("reason").as_string().find("redirect cap") != std::string::npos);
+    }
+    CHECK(step_heads(rc) == std::vector<std::string>({"step a", "step c", "step b"}));
+    CHECK_EQ(rc.resumes, 1);
+
+    auto f5 = run_supervised(kTwoStepPlan, {"HTTP500", R"({"decision":"continue","reason":"ok"})"});
+    auto f5d = sup_decisions(f5);
+    CHECK(!f5d.empty() && f5d[0].at("reason").as_string() == "supervisor call failed");
+    CHECK(sup_usage_count(f5) >= 2);
+    bool err_usage = false;
+    for (const auto& e : f5.events)
+        if (e.type == "llm.usage" && e.data.at("subagent_id").as_string() == "supervisor" &&
+            e.data.at("error_code").is_string())
+            err_usage = true;
+    CHECK(err_usage);
+
+    auto cp = run_supervised(kTwoStepPlan, {R"({"decision":"pause","reason":"look"})"}, true, 0,
+                             [](const std::string& body, const std::string& dir, const std::string& id) {
+                                 if (body.find("Role: Supervisor") != std::string::npos) {
+                                     TaskStore api(dir);
+                                     api.request_cancel(id);
+                                 }
+                             });
+    CHECK_EQ(cp.item.state, std::string("canceled"));
+    CHECK_EQ(cp.pi_prompts.size(), static_cast<std::size_t>(1));
+    CHECK_EQ(cp.resumes, 0);
+
+    const char* research_plan =
+        R"({"summary":"s","plan":[{"id":"r","role":"research","prompt":"look around"},{"id":"b","role":"code","prompt":"step b"}]})";
+    auto cn = run_supervised(research_plan, {R"({"decision":"continue","reason":"ok"})"}, true, 0,
+                             [](const std::string& body, const std::string&, const std::string&) {
+                                 if (body.find("Role: Researcher") != std::string::npos) g_worker_stop = 1;
+                             });
+    g_worker_stop = 0;
+    CHECK_EQ(cn.item.state, std::string("running"));
+    CHECK(sup_decisions(cn).empty());
+    CHECK(cn.pi_prompts.empty());
+    CHECK(!cn.item.paused);
+}
+
 int main() {
     test_model_check();
     test_model_unreachable();
@@ -2568,7 +2704,14 @@ int main() {
     test_supervisor_retry_guidance();
     test_supervisor_retry_cap();
     test_supervisor_redirect_pause_stop();
+    test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
+    {
+        std::error_code ec;
+        std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";
+        for (const auto& ent : std::filesystem::directory_iterator(std::filesystem::temp_directory_path(), ec))
+            if (ent.path().filename().string().rfind(prefix, 0) == 0) std::filesystem::remove_all(ent.path(), ec);
+    }
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  " << g_checks << " checks, " << g_failures
               << " failures\n";
     return g_failures == 0 ? 0 : 1;

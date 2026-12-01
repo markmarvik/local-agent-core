@@ -33,6 +33,7 @@ struct SupervisorDecision {
 SupervisorDecision parse_supervisor_decision(const std::string& text);
 bool supervise_by_default();
 int supervisor_max_retries();
+int supervisor_max_redirects();
 long long supervisor_context_tokens();
 
 int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts);
