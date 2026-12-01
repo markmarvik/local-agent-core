@@ -1,0 +1,4 @@
+Work in the current working directory and plan exactly two code steps:
+1. Create gen.py that writes numbers.txt with 2000 lines of the form "line N: <sha1 hex of the decimal string N>" for N = 1..2000, run it, then print the whole file with cat numbers.txt.
+2. Create count.py that prints the number of lines in numbers.txt, run it, and print the first 3 lines with head -3 numbers.txt.
+Report only the line count and the first line.
