@@ -35,7 +35,8 @@ constexpr const char* kPlanAsk =
 
 constexpr const char* kCodeStepRules =
     "\n\nOnly create or change files that this step explicitly asks for. Do not add tests, "
-    "scripts, or helper files that were not requested.";
+    "scripts, or helper files that were not requested. Never print a whole large file or long "
+    "command output; use head, tail, grep or wc.";
 constexpr const char* kSupervisorPreamble =
     "Role: Supervisor. You review one finished step of a task run and decide what the "
     "run does next. You have no tools and cannot act yourself. You can only choose one "
@@ -462,6 +463,7 @@ constexpr std::size_t kHandoffTaskMax = 1500;
 constexpr std::size_t kHandoffStepMax = 200;
 constexpr std::size_t kHandoffResultMax = 1500;
 constexpr std::size_t kFilesChangedMax = 40;
+constexpr int kMaxStepSegments = 3;
 
 void note_changed_files(HarnessState& st, const std::string& cwd, std::filesystem::file_time_type since) {
     std::error_code ec;
@@ -488,10 +490,16 @@ void note_changed_files(HarnessState& st, const std::string& cwd, std::filesyste
     }
 }
 
-std::string pi_handoff(const HarnessState& st, const std::string& task_prompt, const std::string& step_id) {
+std::string pi_handoff(const HarnessState& st, const std::string& task_prompt, const std::string& step_id,
+                       bool resumed = false) {
     std::string out =
-        "Handoff: earlier steps of this task ran in a Pi session that was closed to keep the context "
-        "small. Inspect the files in the working directory instead of assuming their contents.\n\nTASK:\n" +
+        "Handoff: earlier work on this task ran in a Pi session that was closed to keep the context "
+        "small. Inspect the files in the working directory instead of assuming their contents.\n" +
+        std::string(resumed ? "The current step was interrupted because its session grew too large; it may be partly "
+                              "done. Check the files, then finish it without redoing finished work. Never print whole "
+                              "large files or long command output; use head, tail, grep or wc.\n"
+                            : "") +
+        "\nTASK:\n" +
         clip_middle(task_prompt, kHandoffTaskMax) + "\n\nPLAN:\n";
     for (std::size_t i = 0; i < st.plan.size(); ++i) {
         const Step& s = st.plan[i];
@@ -813,25 +821,47 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     store.save(item);
                 };
                 write_state(store, id, hst);
+                po.max_session_tokens = pi_step_cap_tokens();
                 PiRunResult pr;
-                {
-                    LlmSlot slot(opts.llm.base_url, po.should_stop);
-                    if (slot.canceled()) {
-                        pr.stopped = true;
-                        pr.error = "canceled";
-                    } else {
-                        pr = pi(po);
+                for (int seg = 0;; ++seg) {
+                    pr = PiRunResult();
+                    {
+                        LlmSlot slot(opts.llm.base_url, po.should_stop);
+                        if (slot.canceled()) {
+                            pr.stopped = true;
+                            pr.error = "canceled";
+                        } else {
+                            pr = pi(po);
+                        }
                     }
+                    item.pi_pgid = 0;
+                    item.pi_start = 0;
+                    store.save(item);
+                    for (auto& u : pr.usages) {
+                        if (u.prompt_tokens)
+                            hst.pi_session_tokens = *u.prompt_tokens + (u.completion_tokens ? *u.completion_tokens : 0);
+                        record_turn_usage(store, item, u, step.id);
+                    }
+                    note_changed_files(hst, cwd, step_started);
+                    if (!pr.capped || pr.stopped || seg >= kMaxStepSegments || canceled(store, item, g_worker_stop))
+                        break;
+                    hst.last_code_result = clip_middle(pr.text, kHandoffResultMax);
+                    long long before = hst.pi_session_tokens;
+                    hst.pi_session = fresh_pi_session_dir(id, step.id, hst.pi_session);
+                    hst.pi_session_tokens = 0;
+                    hst.pi_rotations++;
+                    po.session_dir = hst.pi_session;
+                    po.prompt = pi_handoff(hst, item.prompt, step.id, true) + step_prompt + kCodeStepRules;
+                    Json ev = Json::object();
+                    ev.set("agent", "Pi");
+                    ev.set("subagent_id", step.id);
+                    ev.set("before_tokens", before);
+                    ev.set("after_tokens", Agent::estimate_tokens(po.prompt));
+                    ev.set("compactions", static_cast<long long>(hst.pi_rotations));
+                    ev.set("reason", "pi step cap");
+                    store.append_event(id, "compaction", ev);
+                    write_state(store, id, hst);
                 }
-                item.pi_pgid = 0;
-                item.pi_start = 0;
-                store.save(item);
-                for (auto& u : pr.usages) {
-                    if (u.prompt_tokens)
-                        hst.pi_session_tokens = *u.prompt_tokens + (u.completion_tokens ? *u.completion_tokens : 0);
-                    record_turn_usage(store, item, u, step.id);
-                }
-                note_changed_files(hst, cwd, step_started);
                 bool halted = pr.stopped || canceled(store, item, g_worker_stop);
                 step_result = pr.ok ? pr.text : (pr.error.empty() ? pr.text : pr.error + "\n" + pr.text);
                 hst.last_code_result = clip_middle(step_result, kHandoffResultMax);

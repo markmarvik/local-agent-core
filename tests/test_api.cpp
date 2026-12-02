@@ -2108,6 +2108,153 @@ static void test_pi_session_budget() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_pi_step_cap() {
+    unset_model_env();
+    unsetenv("LAC_PI_STEP_CAP");
+    CHECK_EQ(pi_step_cap_tokens(), 65536LL);
+    setenv("LAC_PI_STEP_CAP", "x", 1);
+    CHECK_EQ(pi_step_cap_tokens(), 65536LL);
+    setenv("LAC_PI_STEP_CAP", "0", 1);
+    CHECK_EQ(pi_step_cap_tokens(), 0LL);
+
+    std::string dir = tmpdir();
+    std::string stub = dir + "/pi-stub";
+    {
+        std::ofstream out(stub);
+        out << "#!/bin/sh\n"
+               "echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":\"x\",\"usage\":{\"input\":9000,\"output\":10,\"cacheRead\":500,\"cacheWrite\":0}}}'\n"
+               "sleep 30\n";
+    }
+    ::chmod(stub.c_str(), 0700);
+    PiRunOptions po;
+    po.cwd = dir;
+    po.prompt = "hi";
+    po.bin = stub;
+    po.session_dir = dir + "/sess";
+    po.timeout_ms = 20000;
+    po.max_session_tokens = 5000;
+    auto t0 = std::chrono::steady_clock::now();
+    PiRunResult r = run_pi(po);
+    auto took = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r.capped);
+    CHECK(!r.ok);
+    CHECK_EQ(r.error, std::string("pi session capped"));
+    CHECK(took < 15);
+    po.max_session_tokens = 0;
+    po.timeout_ms = 1500;
+    PiRunResult r2 = run_pi(po);
+    CHECK(!r2.capped);
+    CHECK_EQ(r2.error, std::string("pi timed out"));
+
+    setenv("LAC_PI_SESSION_BUDGET", "0", 1);
+    setenv("LAC_PI_STEP_CAP", "1000", 1);
+    const char* old_root = std::getenv("ARTIXRICE_PI_SESSIONS");
+    std::string saved_root = old_root ? old_root : "";
+    setenv("ARTIXRICE_PI_SESSIONS", (dir + "/pi-sessions").c_str(), 1);
+    TaskStore store(dir + "/state");
+    auto item = store.create("cap", "Build the widget", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    std::vector<std::string> sessions;
+    std::vector<std::string> prompts;
+    std::vector<long long> caps;
+    int calls = 0;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        sessions.push_back(o.session_dir);
+        prompts.push_back(o.prompt);
+        caps.push_back(o.max_session_tokens);
+        std::filesystem::create_directories(o.session_dir);
+        {
+            std::ofstream f(o.session_dir + "/session.jsonl", std::ios::app);
+            f << "{\"type\":\"session\",\"id\":\"s\"}\n";
+        }
+        ++calls;
+        PiRunResult r = pi_ok(o, "partial output tail-" + std::to_string(calls));
+        if (calls == 1) {
+            std::ofstream f(o.cwd + "/half.txt");
+            f << "half";
+            r.ok = false;
+            r.settled = false;
+            r.capped = true;
+            r.error = "pi session capped";
+            r.usages.push_back(pi_usage("c1", 4000, 20));
+            r.usages.push_back(pi_usage("c2", 7000, 30));
+        } else {
+            r.usages.push_back(pi_usage("c3", 500, 10));
+        }
+        return r;
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"plan\",\"plan\":[{\"id\":\"a\",\"role\":\"code\",\"prompt\":\"step a\"}]}"}}]})JSON"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, lo, mt), 0);
+    CHECK_EQ(calls, 2);
+    CHECK_EQ(sessions.size(), static_cast<std::size_t>(2));
+    if (sessions.size() == 2) {
+        CHECK(sessions[0] != sessions[1]);
+        for (const auto& s : sessions) CHECK(valid_pi_session_dir(s, item.id));
+        CHECK_EQ(caps[0], 1000LL);
+        CHECK_EQ(caps[1], 1000LL);
+        CHECK(prompts[0].find("Handoff:") == std::string::npos);
+        CHECK(prompts[1].rfind("Handoff:", 0) == 0);
+        CHECK(prompts[1].find("interrupted") != std::string::npos);
+        CHECK(prompts[1].find("- a (code, current): step a") != std::string::npos);
+        CHECK(prompts[1].find("- half.txt") != std::string::npos);
+        CHECK(prompts[1].find("tail-1") != std::string::npos);
+        CHECK(prompts[1].find("CURRENT STEP:\nstep a") != std::string::npos);
+    }
+    int step_caps = 0;
+    int usages = 0;
+    for (const auto& e : store.events(item.id, 0, 200).events) {
+        if (e.type == "llm.usage" && e.data.at("subagent_id").is_string() && e.data.at("subagent_id").as_string() == "a")
+            ++usages;
+        if (e.type == "compaction" && e.data.at("agent").as_string() == "Pi") {
+            ++step_caps;
+            CHECK_EQ(e.data.at("reason").as_string(), std::string("pi step cap"));
+            CHECK_EQ(e.data.at("before_tokens").as_int(), 7030LL);
+            CHECK(e.data.at("after_tokens").as_int() < e.data.at("before_tokens").as_int());
+        }
+    }
+    CHECK_EQ(step_caps, 1);
+    CHECK_EQ(usages, 3);
+    CHECK_EQ(store.load(item.id)->state, std::string("done"));
+
+    sessions.clear();
+    calls = -100;
+    auto item2 = store.create("capfail", "Never ends", "", false, dir + "/work2", "");
+    std::filesystem::create_directories(dir + "/work2");
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        sessions.push_back(o.session_dir);
+        std::filesystem::create_directories(o.session_dir);
+        {
+            std::ofstream f(o.session_dir + "/session.jsonl", std::ios::app);
+            f << "{\"type\":\"session\",\"id\":\"s\"}\n";
+        }
+        PiRunResult r = pi_ok(o, "still going");
+        r.ok = false;
+        r.settled = false;
+        r.capped = true;
+        r.error = "pi session capped";
+        return r;
+    });
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt2->queue.push_back({200, R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"plan\",\"plan\":[{\"id\":\"a\",\"role\":\"code\",\"prompt\":\"step a\"}]}"}}]})JSON"});
+    run_task_worker(store, item2.id, lo, mt2);
+    CHECK_EQ(sessions.size(), static_cast<std::size_t>(4));
+    auto failed = store.load(item2.id);
+    CHECK_EQ(failed->state, std::string("failed"));
+    CHECK_EQ(failed->error, std::string("pi session capped"));
+
+    unsetenv("LAC_PI_STEP_CAP");
+    unsetenv("LAC_PI_SESSION_BUDGET");
+    if (saved_root.empty()) unsetenv("ARTIXRICE_PI_SESSIONS");
+    else setenv("ARTIXRICE_PI_SESSIONS", saved_root.c_str(), 1);
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
 static void test_sigterm_during_pi_resumes_step() {
     unset_model_env();
     std::string dir = tmpdir();
@@ -3005,6 +3152,7 @@ int main() {
     test_serve_endpoint_submit();
     test_pi_session_usage();
     test_pi_session_budget();
+    test_pi_step_cap();
     test_llm_semaphore();
     test_stable_prefix();
     test_pi_env_bin_and_errors();

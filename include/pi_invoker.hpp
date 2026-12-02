@@ -15,6 +15,7 @@ struct PiRunOptions {
     std::string bin;
     std::string thinking;
     int timeout_ms = 0;
+    long long max_session_tokens = 0;
     std::function<bool()> should_stop;
     std::function<void(long long pgid)> on_started;
 };
@@ -25,6 +26,7 @@ struct PiRunResult {
     bool aborted = false;
     bool ok = false;
     bool stopped = false;
+    bool capped = false;
     std::string text;
     std::string error;
     std::string session_dir;
@@ -37,6 +39,7 @@ std::string default_pi_bin();
 std::string default_pi_thinking();
 int default_pi_timeout_ms();
 long long pi_session_budget_tokens();
+long long pi_step_cap_tokens();
 bool pi_session_has_history(const std::string& session_dir);
 std::string default_pi_session_dir(const std::string& task_id, const std::string& step_id);
 bool valid_step_id(const std::string& id);

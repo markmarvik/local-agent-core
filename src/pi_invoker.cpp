@@ -44,7 +44,7 @@ std::string home_dir() {
     return "/tmp";
 }
 
-void collect_text(const Json& rec, std::string& text, PiRunResult& out) {
+void collect_text(const Json& rec, std::string& text, PiRunResult& out, long long* session_tokens = nullptr) {
     if (!rec.is_object()) return;
     const std::string t = rec.at("type").as_string();
     if (t == "agent_settled") {
@@ -60,6 +60,14 @@ void collect_text(const Json& rec, std::string& text, PiRunResult& out) {
     if (t == "message_end") {
         const Json& msg = rec.at("message");
         if (msg.at("role").as_string() == "assistant") {
+            const Json& us = msg.at("usage");
+            if (session_tokens && us.is_object() && us.at("input").is_number()) {
+                long long n = us.at("input").as_int();
+                if (us.at("cacheRead").is_number()) n += us.at("cacheRead").as_int();
+                if (us.at("cacheWrite").is_number()) n += us.at("cacheWrite").as_int();
+                if (us.at("output").is_number()) n += us.at("output").as_int();
+                *session_tokens = n;
+            }
             if (!msg.at("errorMessage").as_string().empty()) out.error = "pi model error";
             if (msg.at("content").is_string() && text.empty()) text = msg.at("content").as_string();
         }
@@ -123,6 +131,17 @@ long long pi_session_budget_tokens() {
         }
     }
     return 32768;
+}
+
+long long pi_step_cap_tokens() {
+    if (const char* v = std::getenv("LAC_PI_STEP_CAP")) {
+        try {
+            long long n = std::stoll(v);
+            if (n >= 0) return n;
+        } catch (...) {
+        }
+    }
+    return 65536;
 }
 
 bool pi_session_has_history(const std::string& session_dir) {
@@ -379,6 +398,7 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     auto start = std::chrono::steady_clock::now();
     bool timed_out = false;
     bool stopped = false;
+    bool capped = false;
     auto last_stop_check = start;
     int status = 0;
     bool exited = false;
@@ -395,7 +415,12 @@ PiRunResult run_pi(const PiRunOptions& opts) {
             if (line.empty()) continue;
             try {
                 Json rec = Json::parse(line);
-                collect_text(rec, text, out);
+                long long session_tokens = 0;
+                collect_text(rec, text, out, &session_tokens);
+                if (!capped && opts.max_session_tokens > 0 && session_tokens > opts.max_session_tokens) {
+                    capped = true;
+                    ::kill(-pid, SIGTERM);
+                }
             } catch (...) {
                 if (text.empty()) {
                     if (!buf.empty()) buf.push_back('\n');
@@ -464,6 +489,8 @@ PiRunResult run_pi(const PiRunOptions& opts) {
     out.text = text;
     out.ok = !timed_out && out.exit_code == 0 && !out.aborted && out.error.empty() &&
              (out.settled || !text.empty());
+    out.capped = capped && !out.ok;
+    if (out.capped) out.error = "pi session capped";
     if (!out.ok && out.error.empty()) {
         if (out.exit_code == 127) out.error = "pi failed to start";
         else if (!out.settled && text.empty()) out.error = "pi did not finish";
