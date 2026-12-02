@@ -606,6 +606,13 @@ Json TaskStore::item_to_json(const WorkItem& item) const {
     j.set("paused", item.paused);
     j.set("require_approval", item.require_approval);
     j.set("supervise", item.supervise);
+    j.set("kind", item.kind);
+    if (item.kind == "panel") {
+        j.set("panel_size", static_cast<long long>(item.panel_size));
+        Json ps = Json::array();
+        for (const auto& p : item.personas) ps.push_back(Json(p));
+        j.set("personas", std::move(ps));
+    }
     j.set("usage_totals", totals_to_json(item.usage_totals));
     if (item.usage_last)
         j.set("usage_last", llm_usage_to_json(*item.usage_last));
@@ -664,6 +671,14 @@ WorkItem TaskStore::item_from_json(const Json& j) const {
     item.paused = j.at("paused").as_bool();
     item.require_approval = j.at("require_approval").as_bool();
     item.supervise = j.at("supervise").as_bool(false);
+    if (j.at("kind").is_string() && j.at("kind").as_string() == "panel") {
+        item.kind = "panel";
+        item.panel_size = static_cast<int>(j.at("panel_size").as_int());
+        const Json& ps = j.at("personas");
+        if (ps.is_array())
+            for (std::size_t i = 0; i < ps.size(); ++i)
+                if (ps.at(i).is_string()) item.personas.push_back(ps.at(i).as_string());
+    }
     if (j.contains("usage_totals"))
         item.usage_totals = totals_from_json(j.at("usage_totals"));
     if (j.contains("usage_last") && j.at("usage_last").is_object())
@@ -753,6 +768,13 @@ Json TaskStore::public_json(const WorkItem& item) const {
     if (item.paused) j.set("paused", true);
     j.set("supervise", item.supervise);
     if (!item.approval_id.empty()) j.set("approval_id", item.approval_id);
+    j.set("kind", item.kind);
+    if (item.kind == "panel") {
+        j.set("panel_size", static_cast<long long>(item.panel_size));
+        Json ps = Json::array();
+        for (const auto& p : item.personas) ps.push_back(Json(p));
+        j.set("personas", std::move(ps));
+    }
     return j;
 }
 

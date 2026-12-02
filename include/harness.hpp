@@ -4,11 +4,23 @@
 #include <string>
 #include <vector>
 
+#include "json.hpp"
+
 #include "llm_client.hpp"
 #include "pi_invoker.hpp"
 #include "task_store.hpp"
 
 namespace la {
+
+struct PanelSpec {
+    bool panel = false;
+    int size = 0;
+    std::vector<std::string> personas;
+};
+
+bool parse_panel_spec(const Json& body, PanelSpec& spec, std::string& err);
+long long panel_context_tokens();
+
 
 struct HarnessOptions {
     LlmClient::Options llm;

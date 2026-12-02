@@ -72,6 +72,9 @@ struct WorkItem {
     bool paused = false;
     bool require_approval = false;
     bool supervise = false;
+    std::string kind = "task";
+    int panel_size = 0;
+    std::vector<std::string> personas;
     UsageTotals usage_totals;
     std::optional<LlmUsage> usage_last;
     std::vector<std::pair<std::string, UsageTotals>> usage_by_subagent;

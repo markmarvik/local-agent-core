@@ -99,6 +99,8 @@ and anything outside that set becomes pause. Turn it on per task with
 `--supervise` or `"supervise": true`, or for every task with
 `LAC_SUPERVISOR=1`. See the Supervisor section of `docs/plugin-api.md`.
 
+Panel mode runs 3 to 6 text-only agents on one topic, then merges them into agreements, disagreements and a recommendation: `lac panel submit --topic-file F --n 4 [--personas-file P]`, or `"kind":"panel"` on `POST /api/v1/tasks`. Agents share the `LAC_MAX_CONCURRENT_LLM` limit, so with the default of 1 they run one at a time. See Panel mode in `docs/plugin-api.md`.
+
 The versioned API (`docs/plugin-api.md`) listens on `127.0.0.1:18090` and
 requires a bearer token from `~/.local/share/local-agent-core/api-token`
 (override with `LAC_TOKEN_FILE`). Do not print the token. Relay should

@@ -199,7 +199,8 @@ Task model:
 { "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false, "supervise": true }
 ```
 
-- `prompt` is required (alias: `brief`).
+- `prompt` is required (aliases: `brief`, `topic`).
+- `kind` is `task` (default) or `panel`. A panel also takes `panel_size` (integer 3 to 6, default 4) and `personas` (optional array of at most `panel_size` strings, each 1 to 200 characters). `require_approval` is not supported for panels. Invalid panel fields are `422`. The task model includes `kind`, and for panels also `panel_size` and `personas`.
 - `title` is optional (default `untitled`).
 - `require_approval`, if true, moves the task to `waiting_approval` after the first checkpoint and emits `approval.requested`.
 - `supervise`, if true, runs the supervisor after every step (see Supervisor below). When omitted it defaults to `LAC_SUPERVISOR`; a non-boolean value is `422`. The task model includes `supervise`.
@@ -453,6 +454,41 @@ not copied into events. `retry` and `max_retries` appear only on retry,
 and `plan_steps` only on redirect. While the supervisor runs, the task's
 `agents` list shows a `supervisor` node as `active`.
 
+## Panel mode
+
+A panel runs N agents (3 to 6) on one topic, each with its own fresh
+context (`LAC_PANEL_CONTEXT`, default 24000 tokens) and an optional
+persona, then a synthesizer merges their answers into one result with
+agreements, disagreements and a recommendation.
+
+Relay plugin verb `panel`: send `POST /api/v1/tasks` with
+`{"kind":"panel","topic":"...","panel_size":4,"personas":["Skeptic","Pragmatist"]}`,
+then follow the task's events and read the result like any other task.
+Cancel, pause and resume use the normal control verbs. The CLI form is
+`lac panel submit --topic-file F [--n 4] [--personas-file P]` (one persona
+per line).
+
+- Panel agents have no tools and never run Pi; each makes one text-only
+  model call. Their system message is the stable shared prompt plus a fixed
+  panel preamble with their number and persona.
+- They start at the same time, but every model call takes a slot from the
+  `LAC_MAX_CONCURRENT_LLM` semaphore. With the default of `1`, the panel
+  effectively runs one agent at a time. Real overlap needs a higher
+  limit, and a server that accepts that many concurrent sequences.
+- Each agent emits `llm.usage` with `subagent_id` `panel-<i>` (1-based), and
+  the synthesizer emits one with `subagent_id` `synthesizer`. A failed agent
+  still emits its error `llm.usage`.
+- A failed agent does not sink the panel. If at least 2 agents answer, the
+  synthesizer runs and is told which agents failed and why (`Failed
+  panelists: panel-2 (...)`). With fewer than 2 answers the task fails with
+  `panel: fewer than 2 panelists answered`.
+- Cancel stops everything: agents still waiting for a slot give up, any
+  answer that arrives later is discarded, and the synthesizer never runs.
+  If the worker itself is stopped, the panel is rerun from the start when it
+  resumes.
+- Agents appear in the task's `agents` list as `panel-<i>` (role
+  `panelist`) and `synthesizer`.
+
 ## Model and compaction
 
 Workers call `GET /v1/models` on the configured LLM base URL (default
@@ -514,6 +550,7 @@ Environment (never print secret values):
 - `LAC_SUPERVISOR_MAX_RETRIES` — retries per step before pausing (default 2)
 - `LAC_SUPERVISOR_MAX_REDIRECTS` — redirects per task before pausing (default 2)
 - `LAC_SUPERVISOR_CONTEXT` — supervisor context budget in tokens (default 30000)
+- `LAC_PANEL_CONTEXT` — context budget per panel agent in tokens (default 24000)
 - `LAC_MAX_CONCURRENT_LLM` — concurrent model calls (default 1)
 - `LAC_LLM_SLOT_DIR` — semaphore slot directory
 - `LAC_MODEL` — preferred model id

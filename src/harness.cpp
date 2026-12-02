@@ -8,11 +8,13 @@
 #include "model_check.hpp"
 
 #include <algorithm>
-#include <chrono>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <thread>
 
 #include <signal.h>
@@ -58,6 +60,49 @@ constexpr const char* kSynthAsk =
     "You are the Head of Staff. The sub-agents have finished. Write a concise final "
     "result for the user. If they asked for a program, say what was written and how to "
     "run or test it. Reply with plain text, not JSON.\n\n";
+
+constexpr const char* kPanelAsk =
+    "Give your own independent answer to the topic below. Reason it through, state your "
+    "position clearly, and note the main risks or caveats. Reply with plain text, not JSON, "
+    "in at most about 400 words.\n\nTOPIC:\n";
+
+constexpr const char* kSynthesizerPreamble =
+    "Role: Synthesizer. You merge the answers of a panel into one result. You have no tools.";
+
+constexpr const char* kPanelSynthAsk =
+    "Merge the panel answers below into one result for the user. Use three short sections: "
+    "agreements (points most panelists share), disagreements (where they differ and why), "
+    "and a recommendation (your best overall answer). Mention if some panelists failed. "
+    "Reply with plain text, not JSON.\n\n";
+
+std::string panel_preamble(int index, int size, const std::string& persona) {
+    std::string p = "Role: Panel member. You are Panelist " + std::to_string(index) + " of " +
+                    std::to_string(size) + " on a panel. You have no tools; you only write text.";
+    if (!persona.empty()) p += " Persona: " + persona + ".";
+    return p;
+}
+
+std::string clean_persona(const std::string& s) {
+    std::string out;
+    for (char c : s) out.push_back(static_cast<unsigned char>(c) < 0x20 ? ' ' : c);
+    return out;
+}
+
+struct PanelResult {
+    bool done = false;
+    bool ok = false;
+    std::string reply;
+    std::string error;
+    LlmUsage usage;
+    bool has_usage = false;
+};
+
+struct PanelShared {
+    std::mutex mu;
+    std::atomic<bool> stop{false};
+    std::vector<PanelResult> results;
+    int finished = 0;
+};
 
 struct Step {
     std::string id;
@@ -692,6 +737,144 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
         store.append_event(id, "agent.message", msg);
     };
 
+    if (item.kind == "panel") {
+        int n = item.panel_size < 3 ? 3 : (item.panel_size > 6 ? 6 : item.panel_size);
+        auto shared = std::make_shared<PanelShared>();
+        shared->results.resize(static_cast<std::size_t>(n));
+        LlmClient::Options popts = opts.llm;
+        popts.should_stop = [shared]() { return shared->stop.load() || g_worker_stop != 0; };
+        auto pllm = std::make_shared<LlmClient>(popts, opts.transport);
+        Agent::Config pcfg = acfg;
+        pcfg.context_tokens = panel_context_tokens();
+        pcfg.compact_at = 0;
+        std::vector<std::string> names;
+        for (int i = 1; i <= n; ++i) {
+            std::string persona = static_cast<std::size_t>(i) <= item.personas.size()
+                                      ? clean_persona(item.personas[static_cast<std::size_t>(i - 1)])
+                                      : std::string();
+            std::string label = "Panelist " + std::to_string(i) + (persona.empty() ? "" : " (" + persona + ")");
+            names.push_back(label);
+            ensure_agent("panel-" + std::to_string(i), label, "panelist");
+            mark_agent(item, "panel-" + std::to_string(i), "active");
+            Agent::Config cfg = pcfg;
+            cfg.role_preamble = panel_preamble(i, n, persona);
+            std::string ask = std::string(kPanelAsk) + item.prompt;
+            std::thread([shared, pllm, cfg, ask, label, i]() {
+                PanelResult r;
+                try {
+                    if (shared->stop.load()) throw LlmError("canceled", "canceled", LlmUsage{});
+                    Agent a(pllm, label, cfg);
+                    TurnResult tr = a.run_turn(ask);
+                    r.ok = true;
+                    r.reply = tr.reply;
+                    r.usage = tr.usage;
+                    r.has_usage = true;
+                } catch (const LlmError& e) {
+                    r.error = e.code() == "canceled" ? "canceled" : e.what();
+                    r.usage = e.usage();
+                    r.has_usage = e.code() != "canceled";
+                } catch (const std::exception& e) {
+                    r.error = e.what();
+                }
+                r.done = true;
+                std::lock_guard<std::mutex> lock(shared->mu);
+                shared->results[static_cast<std::size_t>(i - 1)] = std::move(r);
+                shared->finished++;
+            }).detach();
+        }
+        store.save(item);
+        while (true) {
+            {
+                std::lock_guard<std::mutex> lock(shared->mu);
+                if (shared->finished >= n) break;
+            }
+            WorkItem probe = item;
+            if (canceled(store, probe, g_worker_stop)) {
+                shared->stop = true;
+                item = probe;
+                return halt(nullptr);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        std::vector<PanelResult> results;
+        {
+            std::lock_guard<std::mutex> lock(shared->mu);
+            results = shared->results;
+        }
+        if (canceled(store, item, g_worker_stop)) return halt(nullptr);
+        int ok_count = 0;
+        std::string answers;
+        std::string failed;
+        for (int i = 1; i <= n; ++i) {
+            const PanelResult& r = results[static_cast<std::size_t>(i - 1)];
+            std::string sid = "panel-" + std::to_string(i);
+            if (r.has_usage) record_turn_usage(store, item, r.usage, sid);
+            if (r.ok) {
+                ++ok_count;
+                item.tokens_in += r.usage.prompt_tokens.value_or(0);
+                item.tokens_out += r.usage.completion_tokens.value_or(0);
+                fold(names[static_cast<std::size_t>(i - 1)], r.reply);
+                std::string clipped = r.reply.size() > 12000 ? r.reply.substr(0, 12000) : r.reply;
+                answers += names[static_cast<std::size_t>(i - 1)] + ":\n" + clipped + "\n\n";
+                mark_agent(item, sid, "done");
+            } else {
+                failed += (failed.empty() ? "" : ", ") + sid + " (" +
+                          (r.error.size() > 120 ? r.error.substr(0, 120) : r.error) + ")";
+                mark_agent(item, sid, "failed");
+            }
+        }
+        store.save(item);
+        if (ok_count < 2) {
+            fail_item(store, item, "panel: fewer than 2 panelists answered");
+            return 1;
+        }
+        checkpoint(store, item, hst, std::to_string(ok_count) + " of " + std::to_string(n) + " panelists answered");
+        wait_unpaused(store, item, g_worker_stop);
+        if (canceled(store, item, g_worker_stop)) return halt(nullptr);
+        ensure_agent("synthesizer", "Synthesizer", "synthesizer");
+        mark_agent(item, "synthesizer", "active");
+        store.save(item);
+        std::string ask = std::string(kPanelSynthAsk) + "TOPIC:\n" + item.prompt + "\n\nPANEL ANSWERS:\n\n" + answers;
+        if (!failed.empty()) ask += "Failed panelists: " + failed + "\n";
+        Agent::Config scfg = acfg;
+        scfg.role_preamble = kSynthesizerPreamble;
+        TurnResult fin;
+        try {
+            Agent synth(llm, "Synthesizer", scfg);
+            fin = synth.run_turn(ask);
+            record_turn_usage(store, item, fin.usage, "synthesizer");
+        } catch (const LlmError& e) {
+            if (e.code() == "canceled") {
+                canceled(store, item, g_worker_stop);
+                return halt(nullptr);
+            }
+            record_turn_usage(store, item, e.usage(), "synthesizer");
+            fail_item(store, item, e.what());
+            return 1;
+        }
+        item.tokens_in += fin.tokens_in;
+        item.tokens_out += fin.tokens_out;
+        item.result = fin.reply;
+        item.result_truncated = static_cast<int>(item.result.size()) > kResultMax;
+        item.summary = item.result.substr(0, std::min(item.result.size(), static_cast<std::size_t>(kSummaryMax)));
+        fold("Synthesizer", fin.reply);
+        mark_agent(item, "synthesizer", "done");
+        hst.synthesized = true;
+        checkpoint(store, item, hst, item.summary);
+        item.state = "done";
+        item.ended_ms = TaskStore::now_ms();
+        item.updated_ms = item.ended_ms;
+        mark_agent(item, "hos", "done");
+        store.save(item);
+        Json res = Json::object();
+        res.set("result", item.summary);
+        store.append_event(id, "task.result", res);
+        Json ts = Json::object();
+        ts.set("state", "done");
+        store.append_event(id, "task.state", ts);
+        return 0;
+    }
+
     std::string usage_sid = "hos";
     try {
         if (!hst.planned) {
@@ -1055,6 +1238,62 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
         write_state(store, id, hst);
         return 1;
     }
+}
+
+bool parse_panel_spec(const Json& body, PanelSpec& spec, std::string& err) {
+    spec = PanelSpec{};
+    err.clear();
+    const Json& kind = body.at("kind");
+    if (kind.is_null()) return true;
+    if (!kind.is_string()) {
+        err = "kind must be a string";
+        return false;
+    }
+    if (kind.as_string() == "task") return true;
+    if (kind.as_string() != "panel") {
+        err = "kind must be task or panel";
+        return false;
+    }
+    if (body.at("require_approval").as_bool(false)) {
+        err = "require_approval is not supported for panels";
+        return false;
+    }
+    spec.panel = true;
+    spec.size = 4;
+    const Json& n = body.at("panel_size");
+    if (!n.is_null()) {
+        if (!n.is_number() || n.as_number() != static_cast<double>(n.as_int()) || n.as_int() < 3 || n.as_int() > 6) {
+            err = "panel_size must be an integer from 3 to 6";
+            return false;
+        }
+        spec.size = static_cast<int>(n.as_int());
+    }
+    const Json& ps = body.at("personas");
+    if (!ps.is_null()) {
+        if (!ps.is_array() || static_cast<int>(ps.size()) > spec.size) {
+            err = "personas must be an array of at most panel_size strings";
+            return false;
+        }
+        for (std::size_t i = 0; i < ps.size(); ++i) {
+            if (!ps.at(i).is_string() || ps.at(i).as_string().empty() || ps.at(i).as_string().size() > 200) {
+                err = "each persona must be a string of 1 to 200 characters";
+                return false;
+            }
+            spec.personas.push_back(ps.at(i).as_string());
+        }
+    }
+    return true;
+}
+
+long long panel_context_tokens() {
+    if (const char* env = std::getenv("LAC_PANEL_CONTEXT")) {
+        try {
+            long long n = std::stoll(env);
+            if (n >= 4096) return n;
+        } catch (...) {
+        }
+    }
+    return 24000;
 }
 
 }  // namespace la
