@@ -76,7 +76,11 @@ ParseStatus parse_cli(const std::vector<std::string>& args, Cli& cli) {
         }
         else if (a == "--port") {
             try {
-                cli.port = std::stoi(next("--port"));
+                std::size_t used = 0;
+                std::string v = next("--port");
+                int p = std::stoi(v, &used);
+                if (used != v.size() || p < 1 || p > 65535) return fail("invalid --port");
+                cli.port = p;
                 cli.port_set = true;
             } catch (...) {
                 return fail("invalid --port");
