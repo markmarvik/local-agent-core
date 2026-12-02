@@ -454,6 +454,17 @@ the last code step's result, each clipped. The worker emits one
 the new prompt, `compactions` the task's rotation count and `reason`
 `pi session budget`. Pi `llm.usage` events are recorded as before.
 
+Growth inside one Pi step is bounded too. While Pi runs, the worker reads
+each assistant `message_end` from Pi's JSON stream; when
+`input + cacheRead + cacheWrite + output` of that call exceeds
+`LAC_PI_STEP_CAP`, it sends SIGTERM to Pi's process group before the next
+model call. The step then continues in a fresh session whose prompt starts
+with the handoff plus a note that the step was interrupted, and the worker
+emits a `compaction` event with `reason` `pi step cap`. A step is resumed at
+most 3 times; after that it ends with the error `pi session capped`. Code
+step prompts also tell Pi never to print whole large files or long command
+output.
+
 Pi does not record time to first token, so `ttft_ms`, `prompt_tok_s` and
 `gen_tok_s` are always `null` for Pi calls. A Pi call that ended with
 `stopReason` `error` or `aborted` has `error_code` `pi_error` or
@@ -645,6 +656,7 @@ Environment (never print secret values):
 - `LAC_LLM_MAX_TOKENS` — optional `max_tokens` sent on each LLM chat request
 - `LAC_CONTEXT_LEN` — context window when the server reports none, cap otherwise
 - `LAC_COMPACT_AT` — override compaction threshold (tokens)
+- `LAC_PI_STEP_CAP` — Pi session size in tokens that ends a code step's Pi run early so it resumes in a fresh session with a handoff (default 65536, `0` disables)
 - `LAC_PI_SESSION_BUDGET` — Pi session size in tokens before the next code step starts a fresh session (default 32768, `0` keeps one session)
 
 ## CLI (same store)
