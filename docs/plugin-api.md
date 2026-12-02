@@ -128,9 +128,13 @@ Idempotency-Key: <key>
   "api": "v1",
   "version": "1.0.0",
   "model": "Qwen3.8-27B",
-  "hyperqwen": { "ok": true, "url": "http://127.0.0.1:18020/v1" }
+  "hyperqwen": { "ok": true, "url": "http://127.0.0.1:18020/v1" },
+  "features": ["schedules", "diff", "rerun", "attachments", "model_select"]
 }
 ```
+
+`features` lists only the capabilities this process actually supports, chosen
+from `schedules`, `diff`, `rerun`, `attachments`, and `model_select`.
 
 `model` is `null` and `hyperqwen.ok` is `false` when the server at
 `http://127.0.0.1:18020/v1` is unreachable. This process never starts,
@@ -152,6 +156,7 @@ Task model:
   "parent_id": null,
   "cwd": "/home/tux/projects/local-agent-core",
   "project": "local-agent-core",
+  "schedule_id": null,
   "agents": [
     { "id": "hos", "name": "Head of Staff", "role": "head_of_staff", "status": "active" },
     { "id": "research", "name": "Researcher", "role": "research", "status": "idle" },
@@ -196,7 +201,7 @@ Task model:
 ### `POST /api/v1/tasks`
 
 ```json
-{ "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false, "supervise": true }
+{ "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false, "supervise": true, "model": "swift", "max_calls": 40, "max_tokens": 4096, "max_prompt_tokens": 1500000, "thinking": false }
 ```
 
 - `prompt` is required (aliases: `brief`, `topic`).
@@ -206,6 +211,26 @@ Task model:
 - `supervise`, if true, runs the supervisor after every step (see Supervisor below). When omitted it defaults to `LAC_SUPERVISOR`; a non-boolean value is `422`. The task model includes `supervise`.
 - `cwd` is an optional working directory the harness (and later, Pi-driven sub-agents) should use.
 - `project` is an optional project or companion id. Both are stored and returned; they do not execute anything.
+- `files` is optional: `[{ "name", "mime", "data_b64" }]`, at most 16 files, 1 MB decoded each. Names are
+  limited to `A-Za-z0-9._-` and are written under the task folder at `attachments/<name>`.
+- `model` is optional. It must be a model id the companion lists at `GET /api/pi/models`. If
+  `LAC_COMPANION_URL` is set, lac uses that endpoint (with `LAC_COMPANION_TOKEN` when set). If the
+  companion is unset or cannot be reached, lac reads `LAC_PI_MODELS`, else `ARTIXRICE_PI_MODELS`, else
+  `~/.pi/agent/models.json`. If that file is missing, it uses `GET /v1/models` on the configured LLM
+  base URL. Unknown ids return `422` `{ "error", "code": "unknown_model" }`. Disabled ids (including
+  `enabled: false`, `disabled: true`, or companion `present: false`) return `422`
+  `{ "error", "code": "model_disabled" }`. If no list can be loaded, the code is `models_unavailable`.
+  The id is stored on the task and passed to Pi (`--model`). The planner still uses the model
+  currently served at `/v1/models` when the selected id is not in that list.
+- `thinking: false` turns Pi thinking off for this task (`--thinking off`), overriding
+  `LAC_PI_THINKING`. Omitted or `true` keeps the process default.
+- `max_calls` is an optional per-task cap on counted model calls (default `LAC_TASK_MAX_CALLS`, 40).
+- `max_prompt_tokens` is an optional per-task cap on cumulative prompt tokens (default
+  `LAC_TASK_MAX_PROMPT_TOKENS`, 1500000). Hitting either cap fails the task with `code`
+  `budget_exceeded` and emits an `error` event with that code.
+- `max_tokens` is an optional per-call completion cap sent as `max_tokens` in each chat body.
+  It overrides `LAC_LLM_MAX_TOKENS`. When neither is set, the field is omitted.
+- `schedule_id` is set when a schedule fires the task, otherwise `null`.
 - Returns `201` and the task model (worker starts detached).
 
 ### Control verbs (POST, JSON object body; `{}` is allowed except approve/deny)
@@ -215,6 +240,62 @@ Task model:
 - `POST /api/v1/tasks/<id>/resume`
 - `POST /api/v1/tasks/<id>/approve` body: `{ "approval_id": "a0123456789abcdef" }`
 - `POST /api/v1/tasks/<id>/deny` body: `{ "approval_id": "a0123456789abcdef" }`
+- `POST /api/v1/tasks/<id>/rerun` body: `{ "model"? }`. Returns `201` and a new task that reuses the
+  original prompt, title, cwd, project, `require_approval`, model, caps, and thinking setting. If
+  `model` is given, it is validated like create and replaces the original.
+
+### `GET /api/v1/tasks/<id>/diff`
+
+Returns the git change in the task's `cwd` since the task started:
+
+```json
+{
+  "base": "abc123...",
+  "files": [{ "path": "src/a.cpp", "status": "M", "additions": 3, "deletions": 1 }],
+  "patch": "diff --git a/src/a.cpp b/src/a.cpp\n...",
+  "truncated": false
+}
+```
+
+`base` is the `HEAD` sha recorded at start. `status` is `A`, `M`, `D`, or `R`. `patch` is a unified
+diff, truncated at 200000 characters when needed (`truncated` is then `true`). Git is run with
+`fork`/`execve`, never a shell. If `cwd` is missing or is not a git repository, the response is
+`422` `{ "error": "...", "code": "not_a_repository" }`.
+
+### Schedules
+
+Times are 5-field cron in the PC's local timezone. Missed runs are not caught up: a due schedule
+creates one normal task (with `schedule_id` set) and then advances to the next future occurrence.
+
+Schedule model `S`:
+
+```json
+{
+  "id": "s0123456789abcdef",
+  "title": "Morning",
+  "prompt": "do digest",
+  "cron": "0 10 * * *",
+  "cwd": "/path/or/null",
+  "enabled": true,
+  "require_approval": false,
+  "next_run_ms": 0,
+  "last_run_ms": null,
+  "last_task_id": null,
+  "last_state": null,
+  "created_ms": 0,
+  "updated_ms": 0
+}
+```
+
+`id` is `s` plus 7–39 characters in `[A-Za-z0-9_-]`. `cwd` may be `null`. `last_run_ms`,
+`last_task_id`, and `last_state` are `null` until the first run.
+
+- `GET /api/v1/schedules` returns `{ "schedules": [S] }`.
+- `POST /api/v1/schedules` body: `{ "title?", "prompt", "cron", "cwd?", "enabled?", "require_approval?", "model?" }`.
+  Returns `201` `S`. `prompt` and `cron` are required.
+- `POST /api/v1/schedules/<id>/update` with any subset of those fields, `/pause`, `/resume`, and
+  `/delete`, each with a JSON object body (`{}` is allowed), return `200` `S`.
+- Errors use `{ "error", "code" }` (`invalid_cron`, `invalid_request`, `not_found`, …).
 
 `approval.requested` events carry a stable `approval_id`. Approve/deny
 require that exact id; a stale or mismatched id returns `409`
@@ -344,7 +425,8 @@ runs. Cancel sends SIGTERM to the recorded pid only while that lock is
 held, `serve` does not respawn a task whose lock is held, and a second
 worker for the same task exits at once.
 
-Pi coding steps make their own model calls. After each Pi step the worker
+Pi coding steps emit `pi.started`, `pi.progress` (after each Pi model call and about every
+two seconds while Pi is running), and `pi.done`. After each Pi step the worker
 reads the assistant messages that step added to its Pi session files
 (`<session-dir>/*.jsonl`, entries with `timestamp` at or after the step's
 start) and emits one `llm.usage` per Pi model call, with `subagent_id`
@@ -535,7 +617,7 @@ non-loopback `--web` listener, `GET /api/state`, `GET /api/events`, and
 The Head of Staff plans the work, checkpoints after each step, and
 delegates coding steps to Pi with the same invocation the companion job
 queue uses (`--mode json --print --offline --provider hyperqwen --model
-hyperqwen --thinking <level> --session-dir <dir> --continue`). Resume
+<task model or hyperqwen> --thinking <level or off> --session-dir <dir> --continue`). Resume
 after a worker or serve restart continues from the last checkpoint.
 
 Environment (never print secret values):
@@ -555,6 +637,12 @@ Environment (never print secret values):
 - `LAC_LLM_SLOT_DIR` — semaphore slot directory
 - `LAC_MODEL` — preferred model id
 - `LAC_MODEL_ALLOWLIST` — extra comma-separated accepted ids
+- `LAC_COMPANION_URL` — companion base URL used to load `GET /api/pi/models` when selecting a model
+- `LAC_COMPANION_TOKEN` — optional bearer token for that request
+- `LAC_PI_MODELS` — Pi `models.json` used when the companion cannot be reached
+- `LAC_TASK_MAX_CALLS` — default per-task call cap (40)
+- `LAC_TASK_MAX_PROMPT_TOKENS` — default per-task cumulative prompt-token cap (1500000)
+- `LAC_LLM_MAX_TOKENS` — optional `max_tokens` sent on each LLM chat request
 - `LAC_CONTEXT_LEN` — context window when the server reports none, cap otherwise
 - `LAC_COMPACT_AT` — override compaction threshold (tokens)
 - `LAC_PI_SESSION_BUDGET` — Pi session size in tokens before the next code step starts a fresh session (default 32768, `0` keeps one session)

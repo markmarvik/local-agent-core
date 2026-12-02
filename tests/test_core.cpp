@@ -2,12 +2,15 @@
 // goes through a mocked HttpTransport.
 
 #include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "agent.hpp"
+#include "cron.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
@@ -590,6 +593,92 @@ static void test_response_render() {
     CHECK(out.rfind("{\"error\":\"x\"}") == out.size() - 13);
 }
 
+
+struct TzGuard {
+    std::string old;
+    bool had = false;
+    TzGuard() {
+        if (const char* z = std::getenv("TZ")) {
+            had = true;
+            old = z;
+        }
+        setenv("TZ", "Europe/Budapest", 1);
+        tzset();
+    }
+    ~TzGuard() {
+        if (had)
+            setenv("TZ", old.c_str(), 1);
+        else
+            unsetenv("TZ");
+        tzset();
+    }
+};
+
+static long long local_ms(int y, int mon, int d, int h, int min, int isdst = -1) {
+    std::tm t{};
+    t.tm_year = y - 1900;
+    t.tm_mon = mon - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min = min;
+    t.tm_sec = 0;
+    t.tm_isdst = isdst;
+    time_t sec = mktime(&t);
+    CHECK(sec != static_cast<time_t>(-1));
+    return static_cast<long long>(sec) * 1000;
+}
+
+static void test_cron_parse_and_next() {
+    TzGuard tz;
+    CronExpr e;
+    std::string err;
+    CHECK(parse_cron("*/15 9-17 * * 1-5", e, err));
+    CHECK(e.ok);
+    CHECK(!parse_cron("* * *", e, err));
+    CHECK(!parse_cron("60 * * * *", e, err));
+    CHECK(!parse_cron("* * * * * *", e, err));
+    CHECK(!parse_cron("", e, err));
+    CHECK(!parse_cron("1-0 * * * *", e, err));
+    CHECK(!parse_cron("0 24 * * *", e, err));
+    CHECK(parse_cron("0 12 * * *", e, err));
+    CHECK(parse_cron("0 0 1 jan *", e, err));
+    CHECK(parse_cron("30 2 * * 0,7", e, err));
+
+    auto n = cron_next_ms("0 12 * * *", local_ms(2026, 1, 15, 10, 0));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 1, 15, 12, 0));
+    n = cron_next_ms("0 12 * * *", local_ms(2026, 1, 15, 12, 0));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 1, 16, 12, 0));
+    n = cron_next_ms("*/15 * * * *", local_ms(2026, 1, 15, 10, 7));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 1, 15, 10, 15));
+    n = cron_next_ms("0 9 * * 1-5", local_ms(2026, 1, 16, 10, 0));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 1, 19, 9, 0));
+}
+
+static void test_cron_dst() {
+    TzGuard tz;
+    auto n = cron_next_ms("0 2 * * *", local_ms(2026, 3, 29, 1, 50, 0));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 3, 30, 2, 0, 1));
+    n = cron_next_ms("30 2 * * *", local_ms(2026, 3, 29, 1, 50, 0));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 3, 30, 2, 30, 1));
+    n = cron_next_ms("30 3 * * *", local_ms(2026, 3, 29, 1, 50, 0));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 3, 29, 3, 30, 1));
+
+    long long first_230 = local_ms(2026, 10, 25, 2, 30, 1);
+    n = cron_next_ms("30 2 * * *", local_ms(2026, 10, 25, 1, 50, 1));
+    CHECK(n.has_value());
+    CHECK_EQ(*n, first_230);
+    n = cron_next_ms("30 2 * * *", first_230);
+    CHECK(n.has_value());
+    CHECK_EQ(*n, local_ms(2026, 10, 26, 2, 30, 0));
+}
+
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
@@ -621,6 +710,8 @@ int main() {
     test_web_not_found();
     test_web_state_sink();
     test_response_render();
+    test_cron_parse_and_next();
+    test_cron_dst();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";

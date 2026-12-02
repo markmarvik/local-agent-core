@@ -55,6 +55,11 @@ struct WorkItem {
     std::string result;
     bool result_truncated = false;
     std::string error;
+    std::string error_code;
+    long long max_calls = 0;
+    long long max_tokens = 0;
+    long long max_prompt_tokens = 0;
+    bool thinking_off = false;
     std::vector<AgentNode> agents;
     long long created_ms = 0;
     long long updated_ms = 0;
@@ -75,6 +80,9 @@ struct WorkItem {
     std::string kind = "task";
     int panel_size = 0;
     std::vector<std::string> personas;
+    std::string schedule_id;
+    std::string git_base_sha;
+    bool git_dirty_at_start = false;
     UsageTotals usage_totals;
     std::optional<LlmUsage> usage_last;
     std::vector<std::pair<std::string, UsageTotals>> usage_by_subagent;
@@ -114,7 +122,7 @@ public:
 
     WorkItem create(const std::string& title, const std::string& prompt, const std::string& parent_id,
                     bool require_approval, const std::string& cwd = "",
-                    const std::string& project = "");
+                    const std::string& project = "", const std::string& schedule_id = "");
     std::optional<WorkItem> load(const std::string& id) const;
     void save(const WorkItem& item);
     TaskPage list(int limit, const std::string& cursor) const;
