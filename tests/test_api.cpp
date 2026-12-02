@@ -320,6 +320,32 @@ static void test_cli_parse() {
     st = parse_cli({"task", "status", "tabc12345678"}, id);
     CHECK(st.ok);
     CHECK_EQ(id.task_id, std::string("tabc12345678"));
+
+    Cli port_hi;
+    st = parse_cli({"serve", "--port", "65536"}, port_hi);
+    CHECK(!st.ok);
+    CHECK_EQ(st.error, std::string("invalid --port"));
+
+    Cli port_trunc;
+    st = parse_cli({"serve", "--port", "99999"}, port_trunc);
+    CHECK(!st.ok);
+
+    Cli port_zero;
+    st = parse_cli({"serve", "--port", "0"}, port_zero);
+    CHECK(!st.ok);
+
+    Cli port_neg;
+    st = parse_cli({"serve", "--port", "-1"}, port_neg);
+    CHECK(!st.ok);
+
+    Cli port_junk;
+    st = parse_cli({"serve", "--port", "8080x"}, port_junk);
+    CHECK(!st.ok);
+
+    Cli port_max;
+    st = parse_cli({"serve", "--port", "65535"}, port_max);
+    CHECK(st.ok);
+    CHECK_EQ(port_max.port, 65535);
 }
 
 static void test_task_store() {
