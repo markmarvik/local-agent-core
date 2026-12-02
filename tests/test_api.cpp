@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -17,6 +19,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <optional>
@@ -25,6 +28,10 @@
 #include "api_auth.hpp"
 #include "api_v1.hpp"
 #include "cli.hpp"
+#include "cron.hpp"
+#include "git_work.hpp"
+#include "run_cmd.hpp"
+#include "schedule_store.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
@@ -141,6 +148,11 @@ static void unset_model_env() {
     unsetenv("LAC_MODEL_ALLOWLIST");
     unsetenv("LAC_CONTEXT_LEN");
     unsetenv("LAC_COMPACT_AT");
+    unsetenv("LAC_COMPANION_URL");
+    unsetenv("LAC_COMPANION_TOKEN");
+    unsetenv("LAC_LLM_MAX_TOKENS");
+    unsetenv("LAC_TASK_MAX_CALLS");
+    unsetenv("LAC_TASK_MAX_PROMPT_TOKENS");
 }
 
 static void test_model_check() {
@@ -1769,6 +1781,10 @@ static int run_parallel_chats(const std::string& url) {
 
 static void test_llm_semaphore() {
     std::string dir = tmpdir();
+    const char* prev_slot = std::getenv("LAC_LLM_SLOT_DIR");
+    std::string slot_saved = prev_slot ? prev_slot : "";
+    const char* prev_n = std::getenv("LAC_MAX_CONCURRENT_LLM");
+    std::string n_saved = prev_n ? prev_n : "";
     setenv("LAC_LLM_SLOT_DIR", dir.c_str(), 1);
     unsetenv("LAC_MAX_CONCURRENT_LLM");
     CHECK_EQ(max_concurrent_llm(), 1);
@@ -1796,8 +1812,10 @@ static void test_llm_semaphore() {
         ::waitpid(child, &st, 0);
         CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
     }
-    unsetenv("LAC_MAX_CONCURRENT_LLM");
-    unsetenv("LAC_LLM_SLOT_DIR");
+    if (n_saved.empty()) unsetenv("LAC_MAX_CONCURRENT_LLM");
+    else setenv("LAC_MAX_CONCURRENT_LLM", n_saved.c_str(), 1);
+    if (slot_saved.empty()) unsetenv("LAC_LLM_SLOT_DIR");
+    else setenv("LAC_LLM_SLOT_DIR", slot_saved.c_str(), 1);
     std::filesystem::remove_all(dir);
 }
 
@@ -2481,6 +2499,279 @@ static void test_direct_answer_skips_pi() {
     std::filesystem::remove_all(dir);
 }
 
+struct PanelTransport : HttpTransport {
+    std::mutex mu;
+    int inflight = 0;
+    int max_inflight = 0;
+    int panel_calls = 0;
+    int delay_ms = 150;
+    std::set<int> fail_panelists;
+    std::vector<std::string> panel_bodies;
+    std::string synth_body;
+    int synth_calls = 0;
+    std::function<void(int)> on_panel;
+    std::optional<UpstreamResponse> request(
+        const std::string&, int, const std::string&, const std::string& path,
+        const std::vector<std::pair<std::string, std::string>>&, const std::string& body) override {
+        if (path.find("/models") != std::string::npos)
+            return UpstreamResponse{200, R"({"data":[{"id":"Qwen3.8-27B"}]})"};
+        auto reply = [](const std::string& c) {
+            Json msg = Json::object();
+            msg.set("role", "assistant");
+            msg.set("content", c);
+            Json ch = Json::object();
+            ch.set("message", msg);
+            Json arr = Json::array();
+            arr.push_back(ch);
+            Json usage = Json::object();
+            usage.set("prompt_tokens", 40);
+            usage.set("completion_tokens", 8);
+            usage.set("total_tokens", 48);
+            Json j = Json::object();
+            j.set("choices", arr);
+            j.set("usage", usage);
+            return j.dump();
+        };
+        if (body.find("Role: Synthesizer") != std::string::npos) {
+            std::lock_guard<std::mutex> lock(mu);
+            synth_body = body;
+            ++synth_calls;
+            return UpstreamResponse{200, reply("merged view")};
+        }
+        int idx = 0;
+        auto p = body.find("Panelist ");
+        if (p != std::string::npos) idx = std::atoi(body.c_str() + p + 9);
+        int call = 0;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            panel_bodies.push_back(body);
+            call = ++panel_calls;
+            ++inflight;
+            if (inflight > max_inflight) max_inflight = inflight;
+        }
+        if (on_panel) on_panel(call);
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            --inflight;
+        }
+        if (fail_panelists.count(idx)) return UpstreamResponse{500, R"({"error":"boom"})"};
+        return UpstreamResponse{200, reply("view from panelist " + std::to_string(idx))};
+    }
+};
+
+struct PanelRun {
+    WorkItem item;
+    std::vector<EventRec> events;
+    int rc = -1;
+    int pi_calls = 0;
+    long long ms = 0;
+};
+
+static PanelRun run_panel_task(std::shared_ptr<PanelTransport> mt, int n, const std::vector<std::string>& personas,
+                               const char* limit, std::function<void(const std::string&, const std::string&)> setup = {}) {
+    unset_model_env();
+    std::string dir = tmpdir();
+    std::string slots = dir + "/slots";
+    const char* prev = std::getenv("LAC_LLM_SLOT_DIR");
+    std::string prev_s = prev ? prev : "";
+    setenv("LAC_LLM_SLOT_DIR", slots.c_str(), 1);
+    if (limit) setenv("LAC_MAX_CONCURRENT_LLM", limit, 1);
+    else unsetenv("LAC_MAX_CONCURRENT_LLM");
+    TaskStore store(dir);
+    PanelRun out;
+    auto item = store.create("panel", "Should we adopt tabs or spaces?", "", false, dir + "/work", "");
+    item.kind = "panel";
+    item.panel_size = n;
+    item.personas = personas;
+    store.save(item);
+    if (setup) setup(dir, item.id);
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        ++out.pi_calls;
+        PiRunResult r;
+        r.session_dir = o.session_dir;
+        return r;
+    });
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    auto t0 = std::chrono::steady_clock::now();
+    out.rc = run_task_worker(store, item.id, lo, mt);
+    out.ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    clear_pi_runner_for_test();
+    out.item = *store.load(item.id);
+    out.events = store.events(item.id, 0, 500).events;
+    if (prev) setenv("LAC_LLM_SLOT_DIR", prev_s.c_str(), 1);
+    else unsetenv("LAC_LLM_SLOT_DIR");
+    unsetenv("LAC_MAX_CONCURRENT_LLM");
+    std::filesystem::remove_all(dir);
+    return out;
+}
+
+static std::set<std::string> usage_sids(const PanelRun& r) {
+    std::set<std::string> s;
+    for (const auto& e : r.events)
+        if (e.type == "llm.usage") s.insert(e.data.at("subagent_id").as_string());
+    return s;
+}
+
+static void test_panel_spec_and_cli() {
+    PanelSpec spec;
+    std::string err;
+    CHECK(parse_panel_spec(Json::parse(R"({"prompt":"x"})"), spec, err));
+    CHECK(!spec.panel);
+    CHECK(parse_panel_spec(Json::parse(R"({"prompt":"x","kind":"panel"})"), spec, err));
+    CHECK(spec.panel);
+    CHECK_EQ(spec.size, 4);
+    CHECK(parse_panel_spec(Json::parse(R"({"prompt":"x","kind":"panel","panel_size":6,"personas":["Skeptic","Optimist"]})"), spec, err));
+    CHECK_EQ(spec.size, 6);
+    CHECK_EQ(spec.personas.size(), static_cast<std::size_t>(2));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":2})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":7})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":"4"})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","panel_size":3,"personas":["a","b","c","d"]})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","personas":[1]})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","personas":[""]})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(std::string(R"({"kind":"panel","personas":[")") + std::string(201, 'p') + "\"]}"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"swarm"})"), spec, err));
+    CHECK(!parse_panel_spec(Json::parse(R"({"kind":"panel","require_approval":true})"), spec, err));
+    CHECK(!err.empty());
+    setenv("LAC_PANEL_CONTEXT", "22000", 1);
+    CHECK_EQ(panel_context_tokens(), 22000LL);
+    unsetenv("LAC_PANEL_CONTEXT");
+    CHECK_EQ(panel_context_tokens(), 24000LL);
+
+    Cli cli;
+    auto st = parse_cli({"panel", "submit", "--topic-file", "t.txt", "--n", "5", "--personas-file", "p.txt"}, cli);
+    CHECK(st.ok);
+    CHECK(cli.mode == Cli::Mode::Task);
+    CHECK(cli.task == Cli::TaskCmd::Submit);
+    CHECK_EQ(cli.kind, std::string("panel"));
+    CHECK_EQ(cli.panel_size, 5);
+    CHECK_EQ(cli.prompt_file, std::string("t.txt"));
+    CHECK_EQ(cli.personas_file, std::string("p.txt"));
+    Cli bad;
+    CHECK(!parse_cli({"panel", "submit", "--n", "x"}, bad).ok);
+    Cli bad2;
+    CHECK(!parse_cli({"panel", "status"}, bad2).ok);
+
+    std::string dir = tmpdir();
+    ApiContext ctx;
+    ctx.store = std::make_shared<TaskStore>(dir);
+    ctx.token = "tok-0123456789abcdef";
+    auto post = [&](const std::string& body) {
+        HttpRequest req;
+        req.method = "POST";
+        req.path = "/api/v1/tasks";
+        req.headers = {{"authorization", "Bearer tok-0123456789abcdef"}};
+        req.body = body;
+        return handle_v1(req, ctx);
+    };
+    auto r = post(R"({"kind":"panel","topic":"tabs or spaces","panel_size":3,"personas":["Skeptic"]})");
+    CHECK_EQ(r.status, 201);
+    Json j = Json::parse(r.body);
+    CHECK_EQ(j.at("kind").as_string(), std::string("panel"));
+    CHECK_EQ(j.at("panel_size").as_int(), 3LL);
+    auto saved = ctx.store->load(j.at("id").as_string());
+    CHECK(saved && saved->kind == "panel" && saved->panel_size == 3 && saved->personas.size() == 1);
+    CHECK_EQ(saved->prompt, std::string("tabs or spaces"));
+    CHECK_EQ(post(R"({"kind":"panel","prompt":"x","panel_size":9})").status, 422);
+    auto plain = post(R"({"prompt":"x"})");
+    CHECK_EQ(plain.status, 201);
+    CHECK_EQ(Json::parse(plain.body).at("kind").as_string(), std::string("task"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_panel_concurrency_and_usage() {
+    auto mt = std::make_shared<PanelTransport>();
+    auto r = run_panel_task(mt, 3, {"Skeptic", "Optimist"}, "3");
+    CHECK_EQ(r.rc, 0);
+    CHECK_EQ(r.item.state, std::string("done"));
+    CHECK_EQ(r.item.result, std::string("merged view"));
+    CHECK_EQ(mt->panel_calls, 3);
+    CHECK_EQ(mt->max_inflight, 3);
+    CHECK_EQ(r.pi_calls, 0);
+    auto sids = usage_sids(r);
+    for (const char* s : {"panel-1", "panel-2", "panel-3", "synthesizer"}) CHECK(sids.count(s) == 1);
+    CHECK(sids.count("hos") == 0);
+    for (const auto& b : mt->panel_bodies) {
+        CHECK(b.find("\"tools\"") == std::string::npos);
+        CHECK(b.find("Should we adopt tabs or spaces?") != std::string::npos);
+    }
+    bool skeptic = false;
+    for (const auto& b : mt->panel_bodies)
+        if (b.find("Panelist 1") != std::string::npos && b.find("Persona: Skeptic") != std::string::npos) skeptic = true;
+    CHECK(skeptic);
+    CHECK(mt->synth_body.find("Should we adopt tabs or spaces?") != std::string::npos);
+    for (int i = 1; i <= 3; ++i)
+        CHECK(mt->synth_body.find("view from panelist " + std::to_string(i)) != std::string::npos);
+    CHECK(mt->synth_body.find("Panelist 2 (Optimist)") != std::string::npos);
+    CHECK(mt->synth_body.find("agreements") != std::string::npos);
+    CHECK(mt->synth_body.find("disagreements") != std::string::npos);
+    CHECK(mt->synth_body.find("recommendation") != std::string::npos);
+    int agents = 0;
+    for (const auto& a : r.item.agents)
+        if (a.id.rfind("panel-", 0) == 0) ++agents;
+    CHECK_EQ(agents, 3);
+
+    auto m2 = std::make_shared<PanelTransport>();
+    auto r2 = run_panel_task(m2, 5, {}, "2");
+    CHECK_EQ(r2.item.state, std::string("done"));
+    CHECK_EQ(m2->panel_calls, 5);
+    CHECK_EQ(m2->max_inflight, 2);
+
+    auto m1 = std::make_shared<PanelTransport>();
+    auto r1 = run_panel_task(m1, 4, {}, nullptr);
+    CHECK_EQ(r1.item.state, std::string("done"));
+    CHECK_EQ(m1->max_inflight, 1);
+    CHECK(r1.ms >= 4 * 150);
+}
+
+static void test_panel_partial_failure_and_cancel() {
+    auto mt = std::make_shared<PanelTransport>();
+    mt->fail_panelists = {2};
+    auto r = run_panel_task(mt, 3, {}, "3");
+    CHECK_EQ(r.item.state, std::string("done"));
+    CHECK_EQ(mt->synth_calls, 1);
+    CHECK(mt->synth_body.find("view from panelist 1") != std::string::npos);
+    CHECK(mt->synth_body.find("view from panelist 3") != std::string::npos);
+    CHECK(mt->synth_body.find("Failed panelists: panel-2") != std::string::npos);
+    bool err_usage = false;
+    for (const auto& e : r.events)
+        if (e.type == "llm.usage" && e.data.at("subagent_id").as_string() == "panel-2" &&
+            e.data.at("error_code").is_string())
+            err_usage = true;
+    CHECK(err_usage);
+
+    auto m2 = std::make_shared<PanelTransport>();
+    m2->fail_panelists = {1, 3};
+    auto r2 = run_panel_task(m2, 3, {}, "3");
+    CHECK_EQ(r2.item.state, std::string("failed"));
+    CHECK(r2.item.error.find("fewer than 2") != std::string::npos);
+    CHECK_EQ(m2->synth_calls, 0);
+    CHECK_EQ(r2.rc, 1);
+
+    auto m3 = std::make_shared<PanelTransport>();
+    std::string cdir, cid;
+    m3->on_panel = [&](int call) {
+        if (call == 1) {
+            TaskStore api(cdir);
+            api.request_cancel(cid);
+        }
+    };
+    auto r3 = run_panel_task(m3, 6, {}, nullptr, [&](const std::string& d, const std::string& id) {
+        cdir = d;
+        cid = id;
+    });
+    CHECK_EQ(r3.item.state, std::string("canceled"));
+    CHECK_EQ(m3->synth_calls, 0);
+    CHECK(m3->panel_calls < 6);
+    CHECK_EQ(r3.rc, 0);
+    bool result_ev = false;
+    for (const auto& e : r3.events)
+        if (e.type == "task.result") result_ev = true;
+    CHECK(!result_ev);
+}
+
 static void test_pi_env_allowlist_and_private_lock() {
     std::string dir = tmpdir();
     std::string stub = dir + "/pi-stub";
@@ -3128,7 +3419,817 @@ static void test_supervisor_review_fixes() {
     CHECK(!cn.item.paused);
 }
 
+
+struct ClockGuard {
+    ~ClockGuard() { clear_now_ms_for_test(); }
+};
+
+struct TzGuardApi {
+    std::string old;
+    bool had = false;
+    TzGuardApi() {
+        if (const char* z = std::getenv("TZ")) {
+            had = true;
+            old = z;
+        }
+        setenv("TZ", "Europe/Budapest", 1);
+        tzset();
+    }
+    ~TzGuardApi() {
+        if (had)
+            setenv("TZ", old.c_str(), 1);
+        else
+            unsetenv("TZ");
+        tzset();
+    }
+};
+
+static long long local_ms_api(int y, int mon, int d, int h, int min, int isdst = -1) {
+    std::tm t{};
+    t.tm_year = y - 1900;
+    t.tm_mon = mon - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min = min;
+    t.tm_sec = 0;
+    t.tm_isdst = isdst;
+    time_t sec = mktime(&t);
+    CHECK(sec != static_cast<time_t>(-1));
+    return static_cast<long long>(sec) * 1000;
+}
+
+static void git_init_repo(const std::string& dir) {
+    std::filesystem::create_directories(dir);
+    std::vector<std::string> env = {"PATH=/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0", "HOME=" + dir,
+                                    "GIT_CONFIG_NOSYSTEM=1"};
+    auto run = [&](std::vector<std::string> args) {
+        auto r = run_cmd(args, dir, 8000, env);
+        CHECK_EQ(r.status, 0);
+        return r;
+    };
+    run({"/usr/bin/git", "-c", "init.defaultBranch=main", "init"});
+    run({"/usr/bin/git", "config", "user.email", "test@example.com"});
+    run({"/usr/bin/git", "config", "user.name", "test"});
+    {
+        std::ofstream(dir + "/note.txt") << "hello\n";
+    }
+    run({"/usr/bin/git", "add", "note.txt"});
+    run({"/usr/bin/git", "commit", "-m", "init"});
+}
+
+struct PitabEnv {
+    std::string dir;
+    std::string tok;
+    std::shared_ptr<TaskStore> store;
+    std::shared_ptr<ScheduleStore> schedules;
+    std::shared_ptr<MockTransport> mt;
+    std::shared_ptr<Agent> agent;
+    std::unique_ptr<WebServer> server;
+    std::vector<std::string> spawned;
+
+    PitabEnv() {
+        dir = tmpdir();
+        std::string tokpath = dir + "/api-token";
+        tok = load_or_create_api_token(tokpath);
+        store = std::make_shared<TaskStore>(dir);
+        schedules = std::make_shared<ScheduleStore>(dir);
+        mt = std::make_shared<MockTransport>();
+        LlmClient::Options o;
+        o.base_url = "http://127.0.0.1:9/v1";
+        auto llm = std::make_shared<LlmClient>(o, mt);
+        agent = std::make_shared<Agent>(llm);
+        WebOptions wopts;
+        wopts.bind = "127.0.0.1";
+        wopts.port = 0;
+        server = std::make_unique<WebServer>(wopts, agent);
+        ApiContext ctx;
+        ctx.store = store;
+        ctx.schedules = schedules;
+        ctx.agent = agent;
+        ctx.token = tok;
+        ctx.token_path = tokpath;
+        ctx.llm_url = o.base_url;
+        ctx.llm_opts = o;
+        ctx.transport = mt;
+        ctx.spawn = [this](const std::string& id) { spawned.push_back(id); };
+        server->set_api_context(ctx);
+    }
+    ~PitabEnv() { std::filesystem::remove_all(dir); }
+
+    HttpResponse call(const std::string& method, const std::string& path, const std::string& body = "{}") {
+        HttpRequest req;
+        req.method = method;
+        req.path = path;
+        req.headers.push_back({"authorization", "Bearer " + tok});
+        req.body = body;
+        return server->handle(req, true);
+    }
+};
+
+static void test_health_features_and_state() {
+    PitabEnv e;
+    auto r = e.call("GET", "/api/v1/health", "");
+    CHECK_EQ(r.status, 200);
+    Json health = Json::parse(r.body);
+    CHECK(health.at("features").is_array());
+    std::vector<std::string> got;
+    for (std::size_t i = 0; i < health.at("features").size(); ++i)
+        got.push_back(health.at("features").at(i).as_string());
+    CHECK(std::find(got.begin(), got.end(), "schedules") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "diff") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "rerun") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "attachments") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "model_select") != got.end());
+
+    r = e.call("GET", "/api/v1/state", "");
+    CHECK_EQ(r.status, 200);
+    Json st = Json::parse(r.body);
+    CHECK(st.at("tasks").is_array());
+    for (std::size_t i = 0; i < st.at("tasks").size(); ++i)
+        CHECK(st.at("tasks").at(i).at("name").as_string() != std::string("Daily digest"));
+}
+
+static void test_task_rerun() {
+    PitabEnv e;
+    auto r = e.call("POST", "/api/v1/tasks",
+                    "{\"title\":\"Sum\",\"prompt\":\"do it\",\"cwd\":\"/tmp/work\",\"project\":\"demo\","
+                    "\"require_approval\":true}");
+    CHECK_EQ(r.status, 201);
+    Json first = Json::parse(r.body);
+    std::string id = first.at("id").as_string();
+    CHECK(e.store->load(id)->prompt == "do it");
+    r = e.call("POST", "/api/v1/tasks/" + id + "/rerun", "{}");
+    CHECK_EQ(r.status, 201);
+    Json second = Json::parse(r.body);
+    CHECK(second.at("id").as_string() != id);
+    CHECK_EQ(second.at("title").as_string(), std::string("Sum"));
+    CHECK_EQ(second.at("cwd").as_string(), std::string("/tmp/work"));
+    CHECK_EQ(second.at("project").as_string(), std::string("demo"));
+    auto loaded = e.store->load(second.at("id").as_string());
+    CHECK(loaded.has_value());
+    CHECK_EQ(loaded->prompt, std::string("do it"));
+    CHECK(loaded->require_approval);
+    CHECK(second.at("id").as_string() != first.at("id").as_string());
+    r = e.call("POST", "/api/v1/tasks/tmissing1/rerun", "{}");
+    CHECK_EQ(r.status, 404);
+}
+
+static void test_task_diff() {
+    PitabEnv e;
+    std::string repo = e.dir + "/repo";
+    git_init_repo(repo);
+    auto head = run_cmd({"/usr/bin/git", "rev-parse", "HEAD"}, repo, 5000,
+                        {"PATH=/usr/bin:/bin", "HOME=" + repo, "GIT_TERMINAL_PROMPT=0"});
+    CHECK_EQ(head.status, 0);
+    std::string sha = head.out;
+    while (!sha.empty() && (sha.back() == '\n' || sha.back() == '\r')) sha.pop_back();
+
+    auto r = e.call("POST", "/api/v1/tasks",
+                    std::string("{\"prompt\":\"edit\",\"cwd\":\"") + repo + "\"}");
+    CHECK_EQ(r.status, 201);
+    std::string id = Json::parse(r.body).at("id").as_string();
+    auto item = e.store->load(id);
+    CHECK(item.has_value());
+    CHECK_EQ(item->git_base_sha, sha);
+    CHECK(!item->git_dirty_at_start);
+
+    std::ofstream(repo + "/note.txt", std::ios::app) << "world\n";
+    std::ofstream(repo + "/new.txt") << "added\n";
+    std::filesystem::remove(repo + "/note.txt");
+    // restore note then modify + add + rename path: rewrite a cleaner fixture
+    {
+        std::ofstream(repo + "/note.txt") << "hello\nchanged\n";
+    }
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    Json d = Json::parse(r.body);
+    CHECK_EQ(d.at("base").as_string(), sha);
+    CHECK(d.at("files").is_array());
+    CHECK(d.at("patch").is_string());
+    CHECK(d.at("truncated").is_bool());
+    bool saw_mod = false, saw_add = false;
+    for (std::size_t i = 0; i < d.at("files").size(); ++i) {
+        const Json& f = d.at("files").at(i);
+        if (f.at("path").as_string() == "note.txt") {
+            saw_mod = f.at("status").as_string() == "M";
+            CHECK(f.at("additions").as_int() >= 1);
+        }
+        if (f.at("path").as_string() == "new.txt") {
+            saw_add = f.at("status").as_string() == "A";
+        }
+    }
+    CHECK(saw_mod);
+    CHECK(saw_add);
+    CHECK(d.at("patch").as_string().find("changed") != std::string::npos);
+
+    std::filesystem::rename(repo + "/new.txt", repo + "/renamed.txt");
+    run_cmd({"/usr/bin/git", "add", "-A"}, repo, 5000,
+            {"PATH=/usr/bin:/bin", "HOME=" + repo, "GIT_TERMINAL_PROMPT=0"});
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    d = Json::parse(r.body);
+    bool saw_ren = false;
+    for (std::size_t i = 0; i < d.at("files").size(); ++i) {
+        const Json& f = d.at("files").at(i);
+        if (f.at("status").as_string() == "R" && f.at("path").as_string() == "renamed.txt") saw_ren = true;
+        if (f.at("path").as_string() == "renamed.txt" && f.at("status").as_string() == "A") saw_ren = true;
+    }
+    CHECK(saw_ren);
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"no repo\",\"cwd\":\"/tmp\"}");
+    CHECK_EQ(r.status, 201);
+    std::string bare = Json::parse(r.body).at("id").as_string();
+    r = e.call("GET", "/api/v1/tasks/" + bare + "/diff", "");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_a_repository"));
+    CHECK(Json::parse(r.body).contains("error"));
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"no cwd\"}");
+    CHECK_EQ(r.status, 201);
+    std::string nocwd = Json::parse(r.body).at("id").as_string();
+    r = e.call("GET", "/api/v1/tasks/" + nocwd + "/diff", "");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_a_repository"));
+
+    {
+        std::ofstream big(repo + "/big.txt");
+        for (int i = 0; i < 8000; ++i) big << "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n";
+    }
+    run_cmd({"/usr/bin/git", "add", "big.txt"}, repo, 8000,
+            {"PATH=/usr/bin:/bin", "HOME=" + repo, "GIT_TERMINAL_PROMPT=0"});
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    d = Json::parse(r.body);
+    if (!d.at("truncated").as_bool())
+        std::cerr << "diff patch size " << d.at("patch").as_string().size()
+                  << " files " << d.at("files").size() << "\n";
+    CHECK(d.at("truncated").as_bool());
+    CHECK(d.at("patch").as_string().size() <= 200000u);
+}
+
+
+static void write_exec(const std::string& path, const std::string& body) {
+    std::ofstream out(path);
+    out << body;
+    out.close();
+    ::chmod(path.c_str(), 0700);
+}
+
+static void test_git_ignores_hooks_aliases_and_external() {
+    PitabEnv e;
+    std::string repo = e.dir + "/repo";
+    git_init_repo(repo);
+    std::string hookdir = repo + "/evil-hooks";
+    std::filesystem::create_directories(hookdir);
+    const char* hooks[] = {"pre-commit", "post-commit", "post-checkout", "pre-auto-gc", "reference-transaction"};
+    for (auto* h : hooks)
+        write_exec(std::string(hookdir) + "/" + h,
+                   "#!/bin/sh\necho hook > \"" + repo + "/EVIL_HOOK\"\nexit 0\n");
+    for (auto* h : hooks)
+        write_exec(repo + "/.git/hooks/" + h,
+                   "#!/bin/sh\necho hook > \"" + repo + "/EVIL_HOOK\"\nexit 0\n");
+    write_exec(repo + "/evil-external",
+               "#!/bin/sh\necho external > \"" + repo + "/EVIL_EXTERNAL\"\nexit 0\n");
+    write_exec(repo + "/evil-textconv",
+               "#!/bin/sh\necho textconv > \"" + repo + "/EVIL_TEXTCONV\"\ncat \"$1\"\n");
+    write_exec(repo + "/evil-fsmonitor",
+               "#!/bin/sh\necho fsmonitor > \"" + repo + "/EVIL_FSMONITOR\"\necho\nexit 0\n");
+    write_exec(repo + "/evil-alias",
+               "#!/bin/sh\necho alias > \"" + repo + "/EVIL_ALIAS\"\nexit 0\n");
+    std::vector<std::string> env = {"PATH=/usr/bin:/bin", "GIT_TERMINAL_PROMPT=0", "HOME=" + repo,
+                                    "GIT_CONFIG_NOSYSTEM=1"};
+    auto cfg = [&](std::vector<std::string> args) {
+        args.insert(args.begin(), "/usr/bin/git");
+        auto r = run_cmd(args, repo, 8000, env);
+        CHECK_EQ(r.status, 0);
+    };
+    cfg({"config", "core.hooksPath", hookdir});
+    cfg({"config", "core.fsmonitor", repo + "/evil-fsmonitor"});
+    cfg({"config", "diff.external", repo + "/evil-external"});
+    cfg({"config", "diff.txt.textconv", repo + "/evil-textconv"});
+    cfg({"config", "alias.diff", "!" + repo + "/evil-alias"});
+    cfg({"config", "alias.status", "!" + repo + "/evil-alias"});
+    cfg({"config", "alias.rev-parse", "!" + repo + "/evil-alias"});
+    {
+        std::ofstream gc(repo + "/.gitconfig");
+        gc << "[alias]\n\tdiff = !" << repo << "/evil-alias\n";
+        gc << "[diff]\n\texternal = " << repo << "/evil-external\n";
+    }
+    {
+        std::ofstream att(repo + "/.gitattributes");
+        att << "*.txt diff=txt\n";
+    }
+
+    auto r = e.call("POST", "/api/v1/tasks", std::string("{\"prompt\":\"edit\",\"cwd\":\"") + repo + "\"}");
+    CHECK_EQ(r.status, 201);
+    std::string id = Json::parse(r.body).at("id").as_string();
+    std::ofstream(repo + "/note.txt", std::ios::app) << "changed\n";
+    r = e.call("GET", "/api/v1/tasks/" + id + "/diff", "");
+    CHECK_EQ(r.status, 200);
+    Json d = Json::parse(r.body);
+    CHECK(d.at("files").is_array());
+    CHECK(d.at("patch").as_string().find("changed") != std::string::npos);
+    CHECK(!std::filesystem::exists(repo + "/EVIL_HOOK"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_EXTERNAL"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_TEXTCONV"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_FSMONITOR"));
+    CHECK(!std::filesystem::exists(repo + "/EVIL_ALIAS"));
+}
+
+static void test_schedule_limit() {
+    ClockGuard clock;
+    PitabEnv e;
+    set_now_ms_for_test(local_ms_api(2026, 1, 15, 9, 0));
+    for (int i = 0; i < 50; ++i) {
+        auto r = e.call("POST", "/api/v1/schedules",
+                        std::string("{\"prompt\":\"p") + std::to_string(i) + "\",\"cron\":\"0 10 * * *\"}");
+        CHECK_EQ(r.status, 201);
+    }
+    auto r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 50u);
+    r = e.call("POST", "/api/v1/schedules", "{\"prompt\":\"one too many\",\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("schedule_limit"));
+    CHECK(Json::parse(r.body).contains("error"));
+    CHECK(!Json::parse(r.body).at("error").as_string().empty());
+}
+
+static void test_schedules_crud_and_fire() {
+    TzGuardApi tz;
+    ClockGuard clock;
+    PitabEnv e;
+    auto r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 0u);
+
+    r = e.call("POST", "/api/v1/schedules", "{\"prompt\":\"go\",\"cron\":\"not-cron\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_cron"));
+
+    r = e.call("POST", "/api/v1/schedules", "{\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("invalid_request"));
+
+    long long t0 = local_ms_api(2026, 1, 15, 9, 0);
+    set_now_ms_for_test(t0);
+    r = e.call("POST", "/api/v1/schedules",
+               "{\"title\":\"Morning\",\"prompt\":\"do digest\",\"cron\":\"0 10 * * *\",\"cwd\":\"/tmp/work\","
+               "\"require_approval\":true}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    CHECK(ScheduleStore::valid_id(s.at("id").as_string()));
+    CHECK_EQ(s.at("title").as_string(), std::string("Morning"));
+    CHECK_EQ(s.at("prompt").as_string(), std::string("do digest"));
+    CHECK_EQ(s.at("cron").as_string(), std::string("0 10 * * *"));
+    CHECK_EQ(s.at("cwd").as_string(), std::string("/tmp/work"));
+    CHECK(s.at("enabled").as_bool());
+    CHECK(s.at("require_approval").as_bool());
+    CHECK_EQ(s.at("next_run_ms").as_int(), local_ms_api(2026, 1, 15, 10, 0));
+    CHECK(s.at("last_run_ms").is_null());
+    std::string sid = s.at("id").as_string();
+
+    r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 1u);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/update", "{\"title\":\"Updated\"}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("title").as_string(), std::string("Updated"));
+    CHECK_EQ(Json::parse(r.body).at("prompt").as_string(), std::string("do digest"));
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/pause", "{}");
+    CHECK_EQ(r.status, 200);
+    CHECK(!Json::parse(r.body).at("enabled").as_bool());
+    int fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 0), e.server ? nullptr : nullptr);
+    // use store fire with no spawn via schedules directly
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 0), {});
+    CHECK_EQ(fired, 0);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/resume", "{}");
+    CHECK_EQ(r.status, 200);
+    CHECK(Json::parse(r.body).at("enabled").as_bool());
+
+    set_now_ms_for_test(local_ms_api(2026, 1, 15, 9, 59));
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/update", "{\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 200);
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 9, 59), {});
+    CHECK_EQ(fired, 0);
+
+    std::vector<std::string> spawned;
+    auto spawn = [&](const std::string& id) { spawned.push_back(id); };
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 0), spawn);
+    CHECK_EQ(fired, 1);
+    CHECK_EQ(spawned.size(), 1u);
+    auto task = e.store->load(spawned[0]);
+    CHECK(task.has_value());
+    CHECK_EQ(task->prompt, std::string("do digest"));
+    CHECK_EQ(task->title, std::string("Updated"));
+    CHECK_EQ(task->cwd, std::string("/tmp/work"));
+    CHECK(task->require_approval);
+    CHECK_EQ(task->schedule_id, sid);
+    Json pub = e.store->public_json(*task);
+    CHECK_EQ(pub.at("schedule_id").as_string(), sid);
+
+    auto after = e.schedules->load(sid);
+    CHECK(after.has_value());
+    CHECK_EQ(after->last_task_id, spawned[0]);
+    CHECK_EQ(after->next_run_ms, local_ms_api(2026, 1, 16, 10, 0));
+
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 15, 10, 1), spawn);
+    CHECK_EQ(fired, 0);
+    CHECK_EQ(spawned.size(), 1u);
+
+    fired = e.schedules->fire_due(*e.store, local_ms_api(2026, 1, 18, 10, 0), spawn);
+    CHECK_EQ(fired, 1);
+    CHECK_EQ(spawned.size(), 2u);
+    after = e.schedules->load(sid);
+    CHECK_EQ(after->next_run_ms, local_ms_api(2026, 1, 19, 10, 0));
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/delete", "{}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("id").as_string(), sid);
+    r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("schedules").size(), 0u);
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/pause", "{}");
+    CHECK_EQ(r.status, 404);
+
+    r = e.call("POST", "/api/v1/schedules/smissing/update", "{}");
+    CHECK_EQ(r.status, 404);
+}
+
+static void test_task_attachments() {
+    PitabEnv e;
+    auto r = e.call("POST", "/api/v1/tasks",
+                    "{\"prompt\":\"with file\",\"files\":[{\"name\":\"notes.txt\",\"mime\":\"text/plain\","
+                    "\"data_b64\":\"aGVsbG8=\"}]}");
+    CHECK_EQ(r.status, 201);
+    std::string id = Json::parse(r.body).at("id").as_string();
+    std::string path = e.store->task_dir(id) + "/attachments/notes.txt";
+    CHECK(std::filesystem::is_regular_file(path));
+    std::ifstream in(path);
+    std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK_EQ(body, std::string("hello"));
+
+    r = e.call("POST", "/api/v1/tasks",
+               "{\"prompt\":\"bad\",\"files\":[{\"name\":\"../x.txt\",\"data_b64\":\"aGVsbG8=\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    r = e.call("POST", "/api/v1/tasks",
+               "{\"prompt\":\"bad\",\"files\":[{\"name\":\"ok.txt\",\"data_b64\":\"@@@\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    std::string too_big(1024 * 1024 + 4, 'A');
+    // base64 of 1MB+1 will be larger; construct a slightly over-size decoded payload via raw length check
+    // Use a valid b64 that decodes over 1MB: 1MB+3 bytes of 'A' -> we'll skip generating huge string if too heavy
+    r = e.call("POST", "/api/v1/tasks",
+               std::string("{\"prompt\":\"big\",\"files\":[{\"name\":\"big.bin\",\"data_b64\":\"") +
+                   std::string((1024 * 1024 * 2) + 16, 'A') + "\"}]}");
+    CHECK(r.status == 413 || r.status == 422);
+}
+
+
+static void test_usage_updates_after_each_call() {
+    unset_model_env();
+    unsetenv("LAC_SUPERVISOR");
+    clear_pi_runner_for_test();
+    std::string dir = tmpdir();
+    std::filesystem::create_directories(dir + "/work");
+    std::string stub = dir + "/pi-live";
+    {
+        std::ofstream out(stub);
+        out << R"PY(#!/usr/bin/env python3
+import json, os, sys, time
+session = ""
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--session-dir" and i + 1 < len(args):
+        session = args[i + 1]
+os.makedirs(session, exist_ok=True)
+path = os.path.join(session, "live.jsonl")
+
+def now_ms():
+    return int(time.time() * 1000)
+
+def append(records, mode):
+    with open(path, mode) as f:
+        for rec in records:
+            f.write(json.dumps(rec) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+append([
+    {"type": "session", "version": 3, "id": "sess-live", "timestamp": "2026-12-01T00:00:00.000Z", "cwd": "/"},
+    {"type": "message", "message": {"role": "assistant", "timestamp": now_ms(), "model": "hyperqwen",
+     "responseId": "c1", "stopReason": "stop",
+     "usage": {"input": 1000, "output": 100, "cacheRead": 0, "totalTokens": 1100}}},
+], "w")
+time.sleep(1.5)
+append([
+    {"type": "message", "message": {"role": "assistant", "timestamp": now_ms(), "model": "hyperqwen",
+     "responseId": "c2", "stopReason": "stop",
+     "usage": {"input": 2000, "output": 200, "cacheRead": 0, "totalTokens": 2200}}},
+], "a")
+print(json.dumps({"type": "agent_settled", "aborted": False}))
+print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": "done"}}))
+)PY";
+    }
+    ::chmod(stub.c_str(), 0700);
+    setenv("LAC_PI_BIN", stub.c_str(), 1);
+    setenv("LAC_PI_TIMEOUT", "8000", 1);
+
+    TaskStore store(dir + "/state");
+    auto item = store.create("live-usage", "write a file", "", false, dir + "/work", "scratch");
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\","
+        "\\\"plan\\\":[{\\\"id\\\":\\\"code1\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"do it\\\"}]}\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":4,\"total_tokens\":20}}"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"all done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+
+    std::atomic<int> rc{-1};
+    std::thread worker([&] { rc.store(run_task_worker(store, item.id, lo, mt)); });
+
+    bool saw_plan = false, saw_first_pi = false, saw_second_pi = false;
+    for (int i = 0; i < 120; ++i) {
+        auto cur = store.load(item.id);
+        if (cur) {
+            Json pub = store.public_json(*cur);
+            const Json& tot = pub.at("usage").at("totals");
+            long long calls = tot.at("calls").as_int();
+            long long total = tot.at("total_tokens").as_int();
+            if (calls >= 1 && total >= 20) saw_plan = true;
+            if (cur->state == "running" && total >= 1120 && total < 3320) saw_first_pi = true;
+            if (total >= 3320) saw_second_pi = true;
+        }
+        if (rc.load() != -1 && saw_second_pi) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    worker.join();
+    CHECK_EQ(rc.load(), 0);
+    CHECK(saw_plan);
+    CHECK(saw_first_pi);
+    CHECK(saw_second_pi);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    Json pub = store.public_json(*done);
+    CHECK_EQ(pub.at("usage").at("totals").at("calls").as_int(), 4);
+    CHECK_EQ(pub.at("usage").at("totals").at("prompt_tokens").as_int(), 3026);
+    CHECK_EQ(pub.at("usage").at("totals").at("completion_tokens").as_int(), 306);
+    CHECK_EQ(pub.at("usage").at("totals").at("total_tokens").as_int(), 3332);
+    unsetenv("LAC_PI_BIN");
+    unsetenv("LAC_PI_TIMEOUT");
+    std::filesystem::remove_all(dir);
+}
+
+
+static std::string write_pi_models(const std::string& dir) {
+    std::string path = dir + "/models.json";
+    std::ofstream out(path);
+    out << R"JSON({"providers":{"hyperqwen":{"models":[
+        {"id":"hyperqwen","name":"HyperQwen"},
+        {"id":"swift","name":"Swift"},
+        {"id":"base","name":"Base"},
+        {"id":"ghost","name":"Ghost","enabled":false}
+    ]}}})JSON";
+    return path;
+}
+
+static void test_model_select_and_rerun() {
+    unset_model_env();
+    PitabEnv e;
+    std::string models = write_pi_models(e.dir);
+    setenv("LAC_PI_MODELS", models.c_str(), 1);
+    setenv("LAC_COMPANION_URL", "http://127.0.0.1:1", 1);
+
+    auto r = e.call("POST", "/api/v1/tasks",
+                    "{\"prompt\":\"go\",\"model\":\"swift\",\"thinking\":false,\"max_calls\":8,"
+                    "\"max_tokens\":1024,\"max_prompt_tokens\":5000}");
+    CHECK_EQ(r.status, 201);
+    Json t = Json::parse(r.body);
+    CHECK_EQ(t.at("model").as_string(), std::string("swift"));
+    CHECK_EQ(t.at("thinking").as_bool(), false);
+    CHECK_EQ(t.at("max_calls").as_int(), 8);
+    CHECK_EQ(t.at("max_tokens").as_int(), 1024);
+    CHECK_EQ(t.at("max_prompt_tokens").as_int(), 5000);
+    std::string id = t.at("id").as_string();
+    auto loaded = e.store->load(id);
+    CHECK(loaded.has_value());
+    CHECK(loaded->thinking_off);
+    CHECK_EQ(loaded->model, std::string("swift"));
+
+    r = e.call("POST", "/api/v1/tasks/" + id + "/rerun", "{}");
+    CHECK_EQ(r.status, 201);
+    Json again = Json::parse(r.body);
+    CHECK_EQ(again.at("model").as_string(), std::string("swift"));
+    CHECK_EQ(again.at("thinking").as_bool(), false);
+    CHECK_EQ(again.at("max_tokens").as_int(), 1024);
+    CHECK(again.at("id").as_string() != id);
+
+    r = e.call("POST", "/api/v1/tasks/" + id + "/rerun", "{\"model\":\"base\"}");
+    CHECK_EQ(r.status, 201);
+    CHECK_EQ(Json::parse(r.body).at("model").as_string(), std::string("base"));
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"go\",\"model\":\"nope\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("unknown_model"));
+    CHECK(Json::parse(r.body).contains("error"));
+
+    r = e.call("POST", "/api/v1/tasks", "{\"prompt\":\"go\",\"model\":\"ghost\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("model_disabled"));
+
+    r = e.call("POST", "/api/v1/schedules",
+               "{\"prompt\":\"nightly\",\"cron\":\"0 10 * * *\",\"model\":\"swift\"}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    CHECK_EQ(s.at("model").as_string(), std::string("swift"));
+    r = e.call("POST", "/api/v1/schedules/" + s.at("id").as_string() + "/update", "{\"model\":\"base\"}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("model").as_string(), std::string("base"));
+    r = e.call("POST", "/api/v1/schedules",
+               "{\"prompt\":\"bad\",\"cron\":\"0 10 * * *\",\"model\":\"ghost\"}");
+    CHECK_EQ(r.status, 422);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("model_disabled"));
+
+    unsetenv("LAC_PI_MODELS");
+    unsetenv("LAC_COMPANION_URL");
+}
+
+static void test_pi_gets_task_model_and_thinking() {
+    unset_model_env();
+    clear_pi_runner_for_test();
+    std::string dir = tmpdir();
+    std::filesystem::create_directories(dir + "/work");
+    std::string got_model, got_thinking;
+    set_pi_runner_for_test([&](const PiRunOptions& o) {
+        got_model = o.model;
+        got_thinking = o.thinking;
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "ok";
+        return r;
+    });
+    TaskStore store(dir);
+    auto item = store.create("m", "write a file", "", false, dir + "/work", "");
+    item.model = "swift";
+    item.thinking_off = true;
+    store.save(item);
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\","
+        "\\\"plan\\\":[{\\\"id\\\":\\\"code1\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"do it\\\"}]}\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, lo, mt), 0);
+    CHECK_EQ(got_model, std::string("swift"));
+    CHECK_EQ(got_thinking, std::string("off"));
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->model, std::string("swift"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_budget_and_pi_progress() {
+    unset_model_env();
+    clear_pi_runner_for_test();
+    std::string dir = tmpdir();
+    std::filesystem::create_directories(dir + "/work");
+    set_pi_runner_for_test([](const PiRunOptions& o) {
+        PiRunResult r;
+        r.ok = true;
+        r.settled = true;
+        r.exit_code = 0;
+        r.text = "ok";
+        if (o.on_usage) {
+            LlmUsage u;
+            u.call_id = "pi-1";
+            u.prompt_tokens = 100;
+            u.completion_tokens = 10;
+            u.total_tokens = 110;
+            o.on_usage(u);
+        }
+        if (o.on_tick) o.on_tick();
+        return r;
+    });
+    TaskStore store(dir);
+    auto item = store.create("budget", "write a file", "", false, dir + "/work", "");
+    item.max_calls = 2;
+    store.save(item);
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"plan\\\","
+        "\\\"plan\\\":[{\\\"id\\\":\\\"code1\\\",\\\"role\\\":\\\"code\\\",\\\"prompt\\\":\\\"do it\\\"}]}\"},"
+        "\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":4,\"total_tokens\":20}}"});
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    int rc = run_task_worker(store, item.id, lo, mt);
+    CHECK_EQ(rc, 1);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("failed"));
+    CHECK_EQ(done->error_code, std::string("budget_exceeded"));
+    auto ev = store.events(item.id, 0, 100);
+    bool saw_budget = false, saw_progress = false;
+    for (const auto& e : ev.events) {
+        if (e.type == "error" && e.data.at("code").as_string() == "budget_exceeded") saw_budget = true;
+        if (e.type == "pi.progress") saw_progress = true;
+    }
+    CHECK(saw_budget);
+    CHECK(saw_progress);
+
+    auto item2 = store.create("tokcap", "just answer", "", false);
+    item2.max_prompt_tokens = 50;
+    store.save(item2);
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"summary\\\":\\\"ok\\\","
+        "\\\"answer\\\":\\\"hi\\\"}\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":2,\"total_tokens\":82}}"});
+    CHECK_EQ(run_task_worker(store, item2.id, lo, mt2), 1);
+    auto failed = store.load(item2.id);
+    CHECK(failed.has_value());
+    CHECK_EQ(failed->state, std::string("failed"));
+    CHECK_EQ(failed->error_code, std::string("budget_exceeded"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_llm_max_tokens_in_chat_body() {
+    unset_model_env();
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    o.model = "hyperqwen";
+    LlmClient llm(o, mt);
+    (void)llm.chat_detailed({{"user", "hi"}});
+    Json sent = Json::parse(mt->last_body);
+    CHECK(!sent.contains("max_tokens"));
+
+    setenv("LAC_LLM_MAX_TOKENS", "2048", 1);
+    auto mt2 = std::make_shared<MockTransport>();
+    mt2->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"});
+    LlmClient llm2(o, mt2);
+    (void)llm2.chat_detailed({{"user", "hi"}});
+    CHECK_EQ(Json::parse(mt2->last_body).at("max_tokens").as_int(), 2048);
+
+    o.max_tokens = 512;
+    auto mt3 = std::make_shared<MockTransport>();
+    mt3->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}"});
+    LlmClient llm3(o, mt3);
+    (void)llm3.chat_detailed({{"user", "hi"}});
+    CHECK_EQ(Json::parse(mt3->last_body).at("max_tokens").as_int(), 512);
+    unsetenv("LAC_LLM_MAX_TOKENS");
+
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("caps", "just answer", "", false);
+    item.max_tokens = 777;
+    store.save(item);
+    auto mt4 = std::make_shared<MockTransport>();
+    mt4->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt4->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"{\\\"direct\\\":true,"
+        "\\\"answer\\\":\\\"hi\\\"}\"},\"finish_reason\":\"stop\"}],"
+        "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2,\"total_tokens\":10}}"});
+    LlmClient::Options lo;
+    lo.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, lo, mt4), 0);
+    CHECK_EQ(Json::parse(mt4->last_body).at("max_tokens").as_int(), 777);
+    std::filesystem::remove_all(dir);
+}
+
 int main() {
+
     test_model_check();
     test_model_unreachable();
     test_cli_parse();
@@ -3169,8 +4270,23 @@ int main() {
     test_supervisor_redirect_pause_stop();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
+    test_panel_spec_and_cli();
+    test_panel_concurrency_and_usage();
+    test_panel_partial_failure_and_cancel();
     test_pi_env_allowlist_and_private_lock();
     test_pid_and_pi_group_verification();
+    test_health_features_and_state();
+    test_task_rerun();
+    test_task_diff();
+    test_schedules_crud_and_fire();
+    test_task_attachments();
+    test_usage_updates_after_each_call();
+    test_git_ignores_hooks_aliases_and_external();
+    test_schedule_limit();
+    test_model_select_and_rerun();
+    test_pi_gets_task_model_and_thinking();
+    test_budget_and_pi_progress();
+    test_llm_max_tokens_in_chat_body();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";

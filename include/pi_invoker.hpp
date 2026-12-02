@@ -14,9 +14,12 @@ struct PiRunOptions {
     std::string session_dir;
     std::string bin;
     std::string thinking;
+    std::string model;
     int timeout_ms = 0;
     long long max_session_tokens = 0;
     std::function<bool()> should_stop;
+    std::function<void(const LlmUsage&)> on_usage;
+    std::function<void()> on_tick;
     std::function<void(long long pgid)> on_started;
 };
 

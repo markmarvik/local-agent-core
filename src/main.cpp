@@ -24,7 +24,9 @@
 #include "json.hpp"
 #include "llm_client.hpp"
 #include "task_runner.hpp"
+#include "schedule_store.hpp"
 #include "task_store.hpp"
+#include "harness.hpp"
 #include "web_server.hpp"
 
 namespace {
@@ -111,6 +113,8 @@ int cmd_submit(const la::Cli& cli) {
 
     la::TaskStore store(cli.state_dir);
     std::string body;
+    la::PanelSpec panel;
+    std::string panel_err;
     {
         la::Json b = la::Json::object();
         if (!cli.title.empty()) b.set("title", cli.title);
@@ -119,6 +123,22 @@ int cmd_submit(const la::Cli& cli) {
         if (!cli.project.empty()) b.set("project", cli.project);
         if (cli.require_approval) b.set("require_approval", true);
         if (cli.supervise) b.set("supervise", *cli.supervise);
+        if (cli.kind == "panel") {
+            b.set("kind", "panel");
+            if (cli.panel_size) b.set("panel_size", static_cast<long long>(cli.panel_size));
+            if (!cli.personas_file.empty()) {
+                std::ifstream pin(cli.personas_file);
+                if (!pin) return fail_json(2, "cannot read personas file");
+                la::Json ps = la::Json::array();
+                std::string line;
+                while (std::getline(pin, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (!line.empty()) ps.push_back(la::Json(line));
+                }
+                b.set("personas", std::move(ps));
+            }
+        }
+        if (!la::parse_panel_spec(b, panel, panel_err)) return fail_json(2, panel_err);
         body = b.dump();
     }
     if (!cli.idempotency_key.empty()) {
@@ -163,8 +183,13 @@ int cmd_submit(const la::Cli& cli) {
     }
 
     auto item = store.create(cli.title, prompt, "", cli.require_approval, cli.cwd, cli.project);
-    if (cli.supervise.value_or(la::supervise_by_default())) {
-        item.supervise = true;
+    if (cli.supervise.value_or(la::supervise_by_default())) item.supervise = true;
+    if (panel.panel) {
+        item.kind = "panel";
+        item.panel_size = panel.size;
+        item.personas = panel.personas;
+    }
+    if (item.supervise || panel.panel) {
         store.save(item);
     }
     if (!cli.idempotency_key.empty())
@@ -226,6 +251,7 @@ int run_server(const la::Cli& cli) {
     auto llm = std::make_shared<la::LlmClient>(opts, transport);
     auto agent = std::make_shared<la::Agent>(llm);
     auto store = std::make_shared<la::TaskStore>(cli.state_dir);
+    auto schedules = std::make_shared<la::ScheduleStore>(cli.state_dir);
 
     std::string token_path = la::token_path_from_env();
     std::string token;
@@ -264,6 +290,7 @@ int run_server(const la::Cli& cli) {
 
     la::ApiContext api;
     api.store = store;
+    api.schedules = schedules;
     api.agent = agent;
     api.token = token;
     api.token_path = token_path;
@@ -272,10 +299,11 @@ int run_server(const la::Cli& cli) {
     api.transport = transport;
     std::string exe = self_exe();
     la::Cli spawn_cli = cli;
-    api.spawn = [spawn_cli, exe](const std::string& id) {
+    auto spawn = [spawn_cli, exe](const std::string& id) {
         std::string err;
         la::spawn_task_worker(spawn_cli, id, exe, err);
     };
+    api.spawn = spawn;
     server.set_api_context(std::move(api));
 
     if (!server.start()) {
@@ -313,8 +341,15 @@ int run_server(const la::Cli& cli) {
     } else {
         std::cout << "[serve] Head of Staff API is loopback-only\n";
     }
-    while (!g_stop)
+    long long last_fire_ms = 0;
+    while (!g_stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        long long now = la::TaskStore::now_ms();
+        if (now - last_fire_ms >= 1000) {
+            last_fire_ms = now;
+            schedules->fire_due(*store, now, spawn);
+        }
+    }
     server.stop();
     la::remove_serve_endpoint(cli.state_dir, ::getpid());
     if (serve_lock_fd >= 0) ::close(serve_lock_fd);

@@ -8,12 +8,14 @@
 #include "agent.hpp"
 #include "http.hpp"
 #include "llm_client.hpp"
+#include "schedule_store.hpp"
 #include "task_store.hpp"
 
 namespace la {
 
 struct ApiContext {
     std::shared_ptr<TaskStore> store;
+    std::shared_ptr<ScheduleStore> schedules;
     std::shared_ptr<Agent> agent;
     std::string token;
     std::string token_path;

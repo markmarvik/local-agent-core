@@ -39,6 +39,9 @@ struct Cli {
     std::string cwd;
     std::string project;
     std::string idempotency_key;
+    std::string kind;
+    int panel_size = 0;
+    std::string personas_file;
 };
 
 struct ParseStatus {
