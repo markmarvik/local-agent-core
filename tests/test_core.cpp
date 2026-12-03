@@ -17,6 +17,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "model_select.hpp"
 #include "run_cmd.hpp"
 #include "web_server.hpp"
 
@@ -856,6 +857,7 @@ int main() {
     test_response_render();
     test_cron_parse_and_next();
     test_cron_dst();
+    test_model_catalog_deep_json_rejected();
     test_git_diff_since_rename();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
