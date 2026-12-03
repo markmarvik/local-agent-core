@@ -319,6 +319,31 @@ static void test_llm_client_non_json_throws() {
     CHECK_THROWS(llm->chat({{"user", "hi"}}));
 }
 
+static void test_llm_client_bad_url_throws_llm_error() {
+    auto m = make_mock();
+    auto llm = make_client(m, "https://127.0.0.1:18020/v1");
+    bool saw_llm_error = false;
+    try {
+        llm->chat({{"user", "hi"}});
+    } catch (const LlmError& e) {
+        saw_llm_error = true;
+        CHECK_EQ(e.code(), std::string("invalid_url"));
+        CHECK(m->calls == 0);
+    }
+    CHECK(saw_llm_error);
+
+    auto m2 = make_mock();
+    auto llm2 = make_client(m2, "http://");
+    bool saw_llm_error2 = false;
+    try {
+        llm2->chat({{"user", "hi"}});
+    } catch (const LlmError& e) {
+        saw_llm_error2 = true;
+        CHECK_EQ(e.code(), std::string("invalid_url"));
+    }
+    CHECK(saw_llm_error2);
+}
+
 // ---- Agent ------------------------------------------------------------------
 
 static void test_agent_turn_and_events() {
@@ -696,6 +721,7 @@ int main() {
     test_llm_client_unreachable_throws();
     test_llm_client_api_key_header();
     test_llm_client_non_json_throws();
+    test_llm_client_bad_url_throws_llm_error();
     test_agent_turn_and_events();
     test_agent_compaction();
     test_agent_failure_rolls_back();
