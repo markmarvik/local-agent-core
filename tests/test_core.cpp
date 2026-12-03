@@ -435,6 +435,27 @@ static void test_agent_state_roundtrip() {
     CHECK_EQ(s2.at("subagents").size(), s1.at("subagents").size());
 }
 
+static void test_agent_import_empty_subagents() {
+    auto m = make_mock();
+    auto llm = make_client(m);
+    Agent agent(llm, "Head of Staff");
+
+    Json j = Json::object();
+    j.set("history", Json::array());
+    j.set("context", Json::object());
+    j.set("subagents", Json::array());
+    j.set("tasks", Json::array());
+    agent.import_state(j);
+
+    m->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"still up\"}}]}"});
+    TurnResult t = agent.run_turn("hello again");
+    CHECK_EQ(t.reply, std::string("still up"));
+    Json st = agent.state_json();
+    CHECK_EQ(st.at("context").at("messages").as_int(), 3);
+    CHECK_EQ(st.at("subagents").size(), 0u);
+}
+
 // ---- WebServer handlers (no socket involved) --------------------------------
 
 static std::shared_ptr<WebServer> make_server(std::shared_ptr<MockTransport> m,
@@ -738,6 +759,7 @@ int main() {
     test_agent_compaction();
     test_agent_failure_rolls_back();
     test_agent_state_roundtrip();
+    test_agent_import_empty_subagents();
     test_web_dashboard();
     test_web_state();
     test_web_events();
