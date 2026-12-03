@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -11,9 +13,11 @@
 
 #include "agent.hpp"
 #include "cron.hpp"
+#include "git_work.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "run_cmd.hpp"
 #include "web_server.hpp"
 
 using namespace la;
@@ -149,6 +153,17 @@ static void test_json_parse_errors() {
 static void test_json_unicode_escapes() {
     Json p = Json::parse("{\"s\":\"\\u00e9\\ud83d\\ude00\"}");
     CHECK_EQ(p.at("s").as_string(), std::string("\xC3\xA9\xF0\x9F\x98\x80"));
+}
+
+static void test_json_dump_large_number() {
+    CHECK_EQ(Json(1e300).dump(), std::string("1.0000000000000001e+300"));
+    CHECK_EQ(Json(-1e300).dump(), std::string("-1.0000000000000001e+300"));
+    CHECK_EQ(Json(1e19).dump(), std::string("1e+19"));
+    CHECK_EQ(Json(1.5e18).dump(), std::string("1.5e+18"));
+    CHECK_EQ(Json(9.0e15).dump(), std::string("9000000000000000"));
+    CHECK_EQ(Json(8999999999999999.0).dump(), std::string("8999999999999999"));
+    CHECK_EQ(Json::parse("1e300").dump(), std::string("1.0000000000000001e+300"));
+    CHECK_EQ(Json::parse("-1e300").dump(), std::string("-1.0000000000000001e+300"));
 }
 
 // ---- URL / HTTP parsing -----------------------------------------------------
@@ -319,28 +334,29 @@ static void test_llm_client_non_json_throws() {
     CHECK_THROWS(llm->chat({{"user", "hi"}}));
 }
 
-static void test_llm_client_bad_base_url_throws_llm_error() {
+static void test_llm_client_bad_url_throws_llm_error() {
     auto m = make_mock();
     auto llm = make_client(m, "https://127.0.0.1:18020/v1");
-    bool threw = false;
+    bool saw_llm_error = false;
     try {
         llm->chat({{"user", "hi"}});
     } catch (const LlmError& e) {
-        threw = true;
-        CHECK_EQ(e.code(), std::string("bad_url"));
+        saw_llm_error = true;
+        CHECK_EQ(e.code(), std::string("invalid_url"));
+        CHECK(m->calls == 0);
     }
-    CHECK(threw);
+    CHECK(saw_llm_error);
 
     auto m2 = make_mock();
-    auto llm2 = make_client(m2, "http://h:99999999999/v1");
-    bool threw2 = false;
+    auto llm2 = make_client(m2, "http://");
+    bool saw_llm_error2 = false;
     try {
         llm2->chat({{"user", "hi"}});
     } catch (const LlmError& e) {
-        threw2 = true;
-        CHECK_EQ(e.code(), std::string("bad_url"));
+        saw_llm_error2 = true;
+        CHECK_EQ(e.code(), std::string("invalid_url"));
     }
-    CHECK(threw2);
+    CHECK(saw_llm_error2);
 }
 
 // ---- Agent ------------------------------------------------------------------
@@ -421,6 +437,27 @@ static void test_agent_state_roundtrip() {
     CHECK_EQ(s2.at("context").at("compactions").as_int(),
              s1.at("context").at("compactions").as_int());
     CHECK_EQ(s2.at("subagents").size(), s1.at("subagents").size());
+}
+
+static void test_agent_import_empty_subagents() {
+    auto m = make_mock();
+    auto llm = make_client(m);
+    Agent agent(llm, "Head of Staff");
+
+    Json j = Json::object();
+    j.set("history", Json::array());
+    j.set("context", Json::object());
+    j.set("subagents", Json::array());
+    j.set("tasks", Json::array());
+    agent.import_state(j);
+
+    m->queue.push_back({200,
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"still up\"}}]}"});
+    TurnResult t = agent.run_turn("hello again");
+    CHECK_EQ(t.reply, std::string("still up"));
+    Json st = agent.state_json();
+    CHECK_EQ(st.at("context").at("messages").as_int(), 3);
+    CHECK_EQ(st.at("subagents").size(), 0u);
 }
 
 // ---- WebServer handlers (no socket involved) --------------------------------
@@ -682,6 +719,61 @@ static void test_cron_parse_and_next() {
     CHECK_EQ(*n, local_ms(2026, 1, 19, 9, 0));
 }
 
+// ---- git_diff_since ---------------------------------------------------------
+
+static bool git_ok(const std::string& cwd, const std::vector<std::string>& args) {
+    std::vector<std::string> argv = {"/usr/bin/git"};
+    argv.insert(argv.end(), args.begin(), args.end());
+    CmdResult r = run_cmd(argv, cwd, 5000);
+    return r.status == 0;
+}
+
+static void write_file(const std::string& path, const std::string& body) {
+    std::ofstream out(path);
+    out << body;
+}
+
+static std::string fresh_git_dir(const std::string& name) {
+    std::string dir = (std::filesystem::temp_directory_path() / name).string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+// A renamed file (git mv) must carry real add/delete counts, not zeros.
+static void test_git_diff_since_rename() {
+    std::string dir = fresh_git_dir("lac-gitsince-test");
+    CHECK(git_ok(dir, {"init", "-q", "."}));
+    std::string body;
+    for (int i = 0; i < 20; ++i) body += "line " + std::to_string(i) + "\n";
+    write_file(dir + "/src.txt", body);
+    CHECK(git_ok(dir, {"add", "src.txt"}));
+    CHECK(git_ok(dir, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c1"}));
+    CHECK(git_ok(dir, {"mv", "src.txt", "dest.txt"}));
+    std::string body2;
+    for (int i = 0; i < 20; ++i) body2 += (i == 5 ? "changed line 5" : "line " + std::to_string(i)) + "\n";
+    write_file(dir + "/dest.txt", body2);
+
+    std::string err_code, err_msg;
+    Json out = git_diff_since(dir, "", err_code, err_msg);
+    CHECK(err_code.empty());
+    CHECK(out.is_object());
+    CHECK(!out.at("base").as_string().empty());
+    Json files = out.at("files");
+    CHECK(files.is_array());
+    CHECK_EQ(files.size(), 1u);
+    if (files.size() == 1) {
+        Json f = files.at(0);
+        CHECK_EQ(f.at("path").as_string(), std::string("dest.txt"));
+        CHECK_EQ(f.at("status").as_string(), std::string("R"));
+        CHECK_EQ(f.at("additions").as_int(), 1);
+        CHECK_EQ(f.at("deletions").as_int(), 1);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 static void test_cron_dst() {
     TzGuard tz;
     auto n = cron_next_ms("0 2 * * *", local_ms(2026, 3, 29, 1, 50, 0));
@@ -707,6 +799,7 @@ int main() {
     test_json_roundtrip();
     test_json_parse_errors();
     test_json_unicode_escapes();
+    test_json_dump_large_number();
     test_url_decode();
     test_parse_http_url();
     test_parse_request_basic();
@@ -720,11 +813,12 @@ int main() {
     test_llm_client_unreachable_throws();
     test_llm_client_api_key_header();
     test_llm_client_non_json_throws();
-    test_llm_client_bad_base_url_throws_llm_error();
+    test_llm_client_bad_url_throws_llm_error();
     test_agent_turn_and_events();
     test_agent_compaction();
     test_agent_failure_rolls_back();
     test_agent_state_roundtrip();
+    test_agent_import_empty_subagents();
     test_web_dashboard();
     test_web_state();
     test_web_events();
@@ -737,6 +831,7 @@ int main() {
     test_response_render();
     test_cron_parse_and_next();
     test_cron_dst();
+    test_git_diff_since_rename();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";

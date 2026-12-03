@@ -43,16 +43,17 @@ public:
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         fd_ = ::open((dir + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (fd_ >= 0) {
-            while (::flock(fd_, LOCK_EX) != 0 && errno == EINTR) {
+        if (fd_ < 0) throw std::runtime_error("cannot open task lock");
+        while (::flock(fd_, LOCK_EX) != 0) {
+            if (errno != EINTR) {
+                ::close(fd_);
+                throw std::runtime_error("cannot lock task");
             }
         }
     }
     ~TaskFileLock() {
-        if (fd_ >= 0) {
-            ::flock(fd_, LOCK_UN);
-            ::close(fd_);
-        }
+        ::flock(fd_, LOCK_UN);
+        ::close(fd_);
     }
     TaskFileLock(const TaskFileLock&) = delete;
     TaskFileLock& operator=(const TaskFileLock&) = delete;

@@ -73,11 +73,14 @@ TurnResult Agent::run_turn(const std::string& prompt) {
     history_.push_back({"user", prompt});
     record_event("chat", name_, "prompt: " + truncate(prompt, 160));
 
-    int sub = subagent_rr_ % static_cast<int>(subagents_.size());
-    subagent_rr_++;
-    SubAgent& sa = subagents_[sub];
-    sa.status = "active";
-    record_event("subagent", sa.name, "switched to " + sa.name + " (" + sa.role + ")");
+    SubAgent* sa = nullptr;
+    if (!subagents_.empty()) {
+        int sub = subagent_rr_ % static_cast<int>(subagents_.size());
+        subagent_rr_++;
+        sa = &subagents_[sub];
+        sa->status = "active";
+        record_event("subagent", sa->name, "switched to " + sa->name + " (" + sa->role + ")");
+    }
 
     TurnResult result;
     try {
@@ -85,12 +88,12 @@ TurnResult Agent::run_turn(const std::string& prompt) {
         result.reply = got.content;
         result.usage = got.usage;
     } catch (const LlmError& e) {
-        sa.status = "idle";
+        if (sa) sa->status = "idle";
         record_event("system", name_, std::string("turn failed: ") + e.what());
         history_.pop_back();
         throw;
     } catch (const std::exception& e) {
-        sa.status = "idle";
+        if (sa) sa->status = "idle";
         record_event("system", name_, std::string("turn failed: ") + e.what());
         history_.pop_back();
         throw;
@@ -106,8 +109,10 @@ TurnResult Agent::run_turn(const std::string& prompt) {
                                     "tok, out=" + std::to_string(result.tokens_out) + "tok)");
     record_event("chat", name_, "reply: " + truncate(result.reply, 160));
 
-    sa.turns++;
-    sa.status = "done";
+    if (sa) {
+        sa->turns++;
+        sa->status = "done";
+    }
 
     long long threshold = compact_threshold(cfg_.context_tokens, cfg_.compact_at, cfg_.reply_reserve);
     if (estimate_history_tokens_locked() >= threshold)
