@@ -20,6 +20,25 @@ std::string slurp(const std::string& path) {
     return ss.str();
 }
 
+bool json_nesting_ok(const std::string& s) {
+    int depth = 0;
+    bool in_str = false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (in_str) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_str = false;
+        } else if (c == '"') {
+            in_str = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > 64) return false;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        }
+    }
+    return true;
+}
+
 bool valid_model_id_shape(const std::string& id) {
     if (id.empty() || id.size() > 80) return false;
     if (id == "." || id == "..") return false;
@@ -71,7 +90,7 @@ bool load_from_pi_file(ModelCatalog& cat) {
     std::string path = pi_models_file();
     if (path.empty()) return false;
     std::string body = slurp(path);
-    if (body.empty()) return false;
+    if (body.empty() || !json_nesting_ok(body)) return false;
     Json j;
     try {
         j = Json::parse(body);
@@ -113,6 +132,7 @@ bool load_from_companion(ModelCatalog& cat) {
     SocketTransport tp(800);
     auto resp = tp.request(host, port, "GET", path, headers, "");
     if (!resp || resp->status != 200) return false;
+    if (!json_nesting_ok(resp->body)) return false;
     Json j;
     try {
         j = Json::parse(resp->body);
@@ -138,6 +158,7 @@ bool load_from_llm(HttpTransport* transport, const LlmClient::Options& llm_opts,
     std::vector<std::pair<std::string, std::string>> headers = {{"accept", "application/json"}};
     auto resp = transport->request(host, port, "GET", path, headers, "");
     if (!resp || resp->status != 200) return false;
+    if (!json_nesting_ok(resp->body)) return false;
     Json j;
     try {
         j = Json::parse(resp->body);
