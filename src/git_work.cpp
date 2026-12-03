@@ -175,6 +175,8 @@ Json git_diff_since(const std::string& cwd, const std::string& base_sha, std::st
             std::string rest = line.substr(t2 + 1);
             auto t3 = rest.find('\t');
             std::string path = t3 == std::string::npos ? rest : rest.substr(t3 + 1);
+            auto sep = path.find(" => ");
+            if (sep != std::string::npos) path = path.substr(sep + 4);
             for (auto& f : files) {
                 if (f.path == path) {
                     f.additions = add;

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -11,9 +13,11 @@
 
 #include "agent.hpp"
 #include "cron.hpp"
+#include "git_work.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "run_cmd.hpp"
 #include "web_server.hpp"
 
 using namespace la;
@@ -658,6 +662,61 @@ static void test_cron_parse_and_next() {
     CHECK_EQ(*n, local_ms(2026, 1, 19, 9, 0));
 }
 
+// ---- git_diff_since ---------------------------------------------------------
+
+static bool git_ok(const std::string& cwd, const std::vector<std::string>& args) {
+    std::vector<std::string> argv = {"/usr/bin/git"};
+    argv.insert(argv.end(), args.begin(), args.end());
+    CmdResult r = run_cmd(argv, cwd, 5000);
+    return r.status == 0;
+}
+
+static void write_file(const std::string& path, const std::string& body) {
+    std::ofstream out(path);
+    out << body;
+}
+
+static std::string fresh_git_dir(const std::string& name) {
+    std::string dir = (std::filesystem::temp_directory_path() / name).string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+// A renamed file (git mv) must carry real add/delete counts, not zeros.
+static void test_git_diff_since_rename() {
+    std::string dir = fresh_git_dir("lac-gitsince-test");
+    CHECK(git_ok(dir, {"init", "-q", "."}));
+    std::string body;
+    for (int i = 0; i < 20; ++i) body += "line " + std::to_string(i) + "\n";
+    write_file(dir + "/src.txt", body);
+    CHECK(git_ok(dir, {"add", "src.txt"}));
+    CHECK(git_ok(dir, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c1"}));
+    CHECK(git_ok(dir, {"mv", "src.txt", "dest.txt"}));
+    std::string body2;
+    for (int i = 0; i < 20; ++i) body2 += (i == 5 ? "changed line 5" : "line " + std::to_string(i)) + "\n";
+    write_file(dir + "/dest.txt", body2);
+
+    std::string err_code, err_msg;
+    Json out = git_diff_since(dir, "", err_code, err_msg);
+    CHECK(err_code.empty());
+    CHECK(out.is_object());
+    CHECK(!out.at("base").as_string().empty());
+    Json files = out.at("files");
+    CHECK(files.is_array());
+    CHECK_EQ(files.size(), 1u);
+    if (files.size() == 1) {
+        Json f = files.at(0);
+        CHECK_EQ(f.at("path").as_string(), std::string("dest.txt"));
+        CHECK_EQ(f.at("status").as_string(), std::string("R"));
+        CHECK_EQ(f.at("additions").as_int(), 1);
+        CHECK_EQ(f.at("deletions").as_int(), 1);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 static void test_cron_dst() {
     TzGuard tz;
     auto n = cron_next_ms("0 2 * * *", local_ms(2026, 3, 29, 1, 50, 0));
@@ -712,6 +771,7 @@ int main() {
     test_response_render();
     test_cron_parse_and_next();
     test_cron_dst();
+    test_git_diff_since_rename();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";
