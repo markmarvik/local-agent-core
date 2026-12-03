@@ -167,6 +167,7 @@ static void test_model_check() {
     CHECK(!is_qwen_3_8_or_newer("Qwen3.5-27B"));
     CHECK(!is_qwen_3_8_or_newer("llama-3"));
     CHECK(!is_qwen_3_8_or_newer("hyperqwen"));
+    CHECK(is_qwen_3_8_or_newer("qwen4294967298"));
 
     Json body = Json::parse("{\"data\":[{\"id\":\"Qwen2.5\"},{\"id\":\"Qwen3.8-27B\"}]}");
     auto ids = parse_models_list(body);
