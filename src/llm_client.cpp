@@ -351,7 +351,12 @@ LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) 
     std::string host;
     int port = 0;
     std::string base;
-    parse_http_url(opts_.base_url, host, port, base);
+    try {
+        parse_http_url(opts_.base_url, host, port, base);
+    } catch (...) {
+        out.usage.error_code = "bad_url";
+        throw LlmError(std::string("bad LLM base URL: ") + opts_.base_url, "bad_url", out.usage);
+    }
     std::string path = base;
     if (!path.empty() && path.back() == '/') path.pop_back();
     path += "/chat/completions";
