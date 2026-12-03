@@ -17,6 +17,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "model_select.hpp"
 #include "run_cmd.hpp"
 #include "web_server.hpp"
 
@@ -774,6 +775,39 @@ static void test_git_diff_since_rename() {
     std::filesystem::remove_all(dir, ec);
 }
 
+static void test_git_diff_since_rename_in_dir() {
+    std::string dir = fresh_git_dir("lac-gitsince-dir-test");
+    std::string sub = dir + "/pkg";
+    std::error_code ec;
+    std::filesystem::create_directories(sub, ec);
+    CHECK(git_ok(dir, {"init", "-q", "."}));
+    std::string body;
+    for (int i = 0; i < 20; ++i) body += "line " + std::to_string(i) + "\n";
+    write_file(sub + "/a.txt", body);
+    CHECK(git_ok(dir, {"add", "pkg/a.txt"}));
+    CHECK(git_ok(dir, {"-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c1"}));
+    CHECK(git_ok(dir, {"mv", "pkg/a.txt", "pkg/b.txt"}));
+    std::string body2;
+    for (int i = 0; i < 20; ++i) body2 += (i == 5 ? "changed line 5" : "line " + std::to_string(i)) + "\n";
+    write_file(sub + "/b.txt", body2);
+
+    std::string err_code, err_msg;
+    Json out = git_diff_since(dir, "", err_code, err_msg);
+    CHECK(err_code.empty());
+    CHECK(out.is_object());
+    Json files = out.at("files");
+    CHECK(files.is_array());
+    CHECK_EQ(files.size(), 1u);
+    if (files.size() == 1) {
+        Json f = files.at(0);
+        CHECK_EQ(f.at("path").as_string(), std::string("pkg/b.txt"));
+        CHECK_EQ(f.at("status").as_string(), std::string("R"));
+        CHECK_EQ(f.at("additions").as_int(), 1);
+        CHECK_EQ(f.at("deletions").as_int(), 1);
+    }
+    std::filesystem::remove_all(dir, ec);
+}
+
 static void test_cron_dst() {
     TzGuard tz;
     auto n = cron_next_ms("0 2 * * *", local_ms(2026, 3, 29, 1, 50, 0));
@@ -856,7 +890,9 @@ int main() {
     test_response_render();
     test_cron_parse_and_next();
     test_cron_dst();
+    test_model_catalog_deep_json_rejected();
     test_git_diff_since_rename();
+    test_git_diff_since_rename_in_dir();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";
