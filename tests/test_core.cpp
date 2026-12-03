@@ -795,6 +795,31 @@ static void test_cron_dst() {
     CHECK_EQ(*n, local_ms(2026, 10, 26, 2, 30, 0));
 }
 
+static void test_model_catalog_deep_json_rejected() {
+    unsetenv("LAC_COMPANION_URL");
+    unsetenv("ARTIXRICE_PI_MODELS");
+    setenv("LAC_PI_MODELS", "/nonexistent/lac-test/models.json", 1);
+
+    auto mock = make_mock();
+    std::string deep(1000000, '[');
+    deep += std::string(1000000, ']');
+    mock->queue.push_back({200, deep});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    ModelCatalog cat = load_model_catalog(mock.get(), o);
+    CHECK(cat.models.empty());
+    CHECK(cat.source.empty());
+
+    mock = make_mock();
+    mock->queue.push_back({200, "{\"data\":[{\"id\":\"m1\"}]}"});
+    cat = load_model_catalog(mock.get(), o);
+    CHECK_EQ(cat.models.size(), std::size_t(1));
+    CHECK_EQ(cat.models[0].id, std::string("m1"));
+    CHECK_EQ(cat.source, std::string("llm"));
+
+    unsetenv("LAC_PI_MODELS");
+}
+
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
