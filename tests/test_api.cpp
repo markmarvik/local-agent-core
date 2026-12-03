@@ -3762,6 +3762,22 @@ static void test_git_ignores_hooks_aliases_and_external() {
     CHECK(!std::filesystem::exists(repo + "/EVIL_ALIAS"));
 }
 
+static void test_run_cmd_timeout_is_wall_clock() {
+    std::string cat = "/usr/bin/cat";
+    if (!std::filesystem::exists(cat)) cat = "/bin/cat";
+    CHECK(std::filesystem::exists(cat));
+    auto t0 = std::chrono::steady_clock::now();
+    auto r = run_cmd({cat, "/dev/zero"}, "", 500);
+    long long ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(r.started);
+    CHECK(r.timed_out);
+    CHECK_EQ(r.status, -1);
+    CHECK(r.out.size() >= 4096);
+    CHECK(ms >= 400);
+    CHECK(ms < 5000);
+}
+
 static void test_schedule_limit() {
     ClockGuard clock;
     PitabEnv e;
@@ -4308,6 +4324,7 @@ int main() {
     test_task_attachments();
     test_usage_updates_after_each_call();
     test_git_ignores_hooks_aliases_and_external();
+    test_run_cmd_timeout_is_wall_clock();
     test_schedule_limit();
     test_model_select_and_rerun();
     test_pi_gets_task_model_and_thinking();
