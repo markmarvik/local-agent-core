@@ -1,0 +1,7 @@
+task,state,wall_s,model_s,prompt_tokens,completion_tokens,calls,llm_usage_prompt_tokens_sum,max_prompt_tokens,pi_calls,compactions,by_subagent_prompt_tokens
+direct-qa,done,20.1,0.5,240,16,1,240,240,0,0,hos=240
+research-files,done,20.0,3.5,977,227,3,977,534,0,0,hos=818;read-docs=159
+code-multi-step,done,40.1,26.2,39554,1961,10,39554,6039,8,0,hos=1111;calc-basics=7945;calc-ext=13716;test-run=16782
+code-large-output,done,80.1,74.2,204297,1663,8,204297,49068,6,0,hos=1190;gen=56719;count=146388
+supervise-code,done,40.1,29.0,36021,2092,12,36021,5875,7,0,hos=1243;create-textstats=7981;supervisor=1621;extend-textstats=8947;add-tests-run-fix=16229
+long-synth,done,20.0,14.7,2367,1140,9,2367,1269,0,0,hos=1603;r1=109;r2=109;r3=109;r4=109;r5=109;r6=109;w1=110
