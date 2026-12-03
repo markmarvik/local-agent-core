@@ -198,8 +198,8 @@ void dump_to(const Json& j, std::string& out, int indent, int depth) {
         case Json::Type::Bool: out += j.as_bool() ? "true" : "false"; break;
         case Json::Type::Number: {
             double v = j.as_number();
-            if (std::isfinite(v) && v == static_cast<double>(static_cast<long long>(v)) &&
-                std::fabs(v) < 9.0e15) {
+            if (std::isfinite(v) && std::fabs(v) < 9.0e15 &&
+                v == static_cast<double>(static_cast<long long>(v))) {
                 out += std::to_string(static_cast<long long>(v));
             } else {
                 char buf[32];

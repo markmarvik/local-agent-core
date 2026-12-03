@@ -151,6 +151,17 @@ static void test_json_unicode_escapes() {
     CHECK_EQ(p.at("s").as_string(), std::string("\xC3\xA9\xF0\x9F\x98\x80"));
 }
 
+static void test_json_dump_large_number() {
+    CHECK_EQ(Json(1e300).dump(), std::string("1.0000000000000001e+300"));
+    CHECK_EQ(Json(-1e300).dump(), std::string("-1.0000000000000001e+300"));
+    CHECK_EQ(Json(1e19).dump(), std::string("1e+19"));
+    CHECK_EQ(Json(1.5e18).dump(), std::string("1.5e+18"));
+    CHECK_EQ(Json(9.0e15).dump(), std::string("9000000000000000"));
+    CHECK_EQ(Json(8999999999999999.0).dump(), std::string("8999999999999999"));
+    CHECK_EQ(Json::parse("1e300").dump(), std::string("1.0000000000000001e+300"));
+    CHECK_EQ(Json::parse("-1e300").dump(), std::string("-1.0000000000000001e+300"));
+}
+
 // ---- URL / HTTP parsing -----------------------------------------------------
 
 static void test_url_decode() {
@@ -683,6 +694,7 @@ int main() {
     test_json_roundtrip();
     test_json_parse_errors();
     test_json_unicode_escapes();
+    test_json_dump_large_number();
     test_url_decode();
     test_parse_http_url();
     test_parse_request_basic();
