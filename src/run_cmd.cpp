@@ -2,9 +2,9 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstring>
-#include <ctime>
 #include <string>
 #include <vector>
 
@@ -110,8 +110,9 @@ CmdResult run_cmd(const std::vector<std::string>& argv, const std::string& cwd, 
     const std::size_t cap = 8 * 1024 * 1024;
     int status = 0;
     bool done = false;
-    int waited = 0;
     const int slice = 20;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!done) {
         pollfd fds[2]{};
         fds[0].fd = out_pipe[0];
@@ -131,16 +132,13 @@ CmdResult run_cmd(const std::vector<std::string>& argv, const std::string& cwd, 
             done = true;
             break;
         }
-        if (timeout_ms > 0) {
-            waited += slice;
-            if (waited >= timeout_ms) {
-                r.timed_out = true;
-                ::kill(pid, SIGKILL);
-                while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-                }
-                done = true;
-                break;
+        if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
+            r.timed_out = true;
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }
+            done = true;
+            break;
         }
     }
     drain_fd(out_pipe[0], r.out, cap);
