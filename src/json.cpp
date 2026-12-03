@@ -8,6 +8,8 @@ namespace la {
 
 namespace {
 
+constexpr int kMaxNesting = 64;
+
 void append_utf8(std::string& out, unsigned cp) {
     if (cp < 0x80) {
         out += static_cast<char>(cp);
@@ -29,6 +31,7 @@ void append_utf8(std::string& out, unsigned cp) {
 struct Parser {
     const std::string& s;
     std::size_t i = 0;
+    int depth = 0;
 
     explicit Parser(const std::string& text) : s(text) {}
 
@@ -174,9 +177,13 @@ struct Parser {
     Json parse_value() {
         skip_ws();
         char c = peek();
+        if (c == '{' || c == '[') {
+            if (++depth > kMaxNesting) fail("nesting too deep");
+            Json v = c == '{' ? parse_object() : parse_array();
+            --depth;
+            return v;
+        }
         switch (c) {
-            case '{': return parse_object();
-            case '[': return parse_array();
             case '"': return Json(parse_string());
             case 't': literal("true"); return Json(true);
             case 'f': literal("false"); return Json(false);

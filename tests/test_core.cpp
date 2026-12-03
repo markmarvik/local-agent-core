@@ -17,6 +17,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "model_select.hpp"
 #include "run_cmd.hpp"
 #include "web_server.hpp"
 
@@ -148,6 +149,12 @@ static void test_json_parse_errors() {
     CHECK_THROWS(Json::parse("1 2"));
     CHECK_THROWS(Json::parse("\"unterminated"));
     CHECK_THROWS(Json::parse("{'a':1}"));
+}
+
+static void test_json_deep_nesting_throws() {
+    std::string deep(1000000, '[');
+    deep += std::string(1000000, ']');
+    CHECK_THROWS(Json::parse(deep));
 }
 
 static void test_json_unicode_escapes() {
@@ -823,6 +830,7 @@ static void test_model_catalog_deep_json_rejected() {
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
+    test_json_deep_nesting_throws();
     test_json_unicode_escapes();
     test_json_dump_large_number();
     test_url_decode();
@@ -856,6 +864,7 @@ int main() {
     test_response_render();
     test_cron_parse_and_next();
     test_cron_dst();
+    test_model_catalog_deep_json_rejected();
     test_git_diff_since_rename();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
