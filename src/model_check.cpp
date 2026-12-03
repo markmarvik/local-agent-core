@@ -102,7 +102,7 @@ bool is_qwen_3_8_or_newer(std::string_view text) {
         if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) continue;
         int major = 0;
         while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
-            major = major * 10 + (s[pos] - '0');
+            if (major < 9999) major = major * 10 + (s[pos] - '0');
             ++pos;
         }
         int minor = 0;
@@ -110,7 +110,7 @@ bool is_qwen_3_8_or_newer(std::string_view text) {
             ++pos;
             if (pos >= s.size() || !std::isdigit(static_cast<unsigned char>(s[pos]))) continue;
             while (pos < s.size() && std::isdigit(static_cast<unsigned char>(s[pos]))) {
-                minor = minor * 10 + (s[pos] - '0');
+                if (minor < 9999) minor = minor * 10 + (s[pos] - '0');
                 ++pos;
             }
         }
