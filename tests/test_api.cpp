@@ -390,6 +390,19 @@ static void test_task_store() {
     CHECK_EQ(pub2.at("cwd").as_string(), std::string("/tmp/work"));
     CHECK_EQ(pub2.at("project").as_string(), std::string("demo-project"));
 
+    std::error_code ec;
+    std::filesystem::create_directories(dir + "/tasks/" + item.id + "/.lock", ec);
+    bool threw = false;
+    try {
+        store.save(item);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw);
+    auto intact = store.load(item.id);
+    CHECK(intact.has_value());
+    CHECK_EQ(intact->state, std::string("queued"));
+
     std::filesystem::remove_all(dir);
 }
 
