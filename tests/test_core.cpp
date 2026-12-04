@@ -851,6 +851,30 @@ static void test_model_catalog_deep_json_rejected() {
     unsetenv("LAC_PI_MODELS");
 }
 
+static void test_model_catalog_tagged_ids() {
+    unsetenv("LAC_COMPANION_URL");
+    unsetenv("ARTIXRICE_PI_MODELS");
+    std::string dir = (std::filesystem::temp_directory_path() / "lac-models-test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::string path = dir + "/models.json";
+    write_file(path, "{\"models\":[\"llama3.1:8b\",\"gpt-4o-mini\","
+                     "{\"id\":\"mistral:7b\"},{\"id\":\"qwen2.5:0.5b\",\"disabled\":true}]}\n");
+    setenv("LAC_PI_MODELS", path.c_str(), 1);
+    LlmClient::Options o;
+    ModelCatalog cat = load_model_catalog(nullptr, o);
+    CHECK_EQ(cat.source, std::string("pi_models"));
+    CHECK_EQ(cat.models.size(), std::size_t(4));
+    std::string err_code, err_msg;
+    CHECK(validate_model_id("llama3.1:8b", nullptr, o, err_code, err_msg));
+    CHECK(validate_model_id("gpt-4o-mini", nullptr, o, err_code, err_msg));
+    CHECK(!validate_model_id("qwen2.5:0.5b", nullptr, o, err_code, err_msg));
+    CHECK_EQ(err_code, std::string("model_disabled"));
+    unsetenv("LAC_PI_MODELS");
+    std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
@@ -889,6 +913,7 @@ int main() {
     test_cron_parse_and_next();
     test_cron_dst();
     test_model_catalog_deep_json_rejected();
+    test_model_catalog_tagged_ids();
     test_git_diff_since_rename();
     test_model_catalog_deep_json_rejected();
     test_default_task_max_calls();
