@@ -380,6 +380,15 @@ static void test_task_store() {
     big.set("text", huge);
     auto ev2 = store.append_event(item.id, "agent.message", big);
     CHECK(ev2.truncated);
+    CHECK(ev2.data.contains("text"));
+    CHECK(static_cast<int>(ev2.data.at("text").as_string().size()) <= kEventPayloadMax);
+
+    Json mixed = Json::object();
+    mixed.set("text", "ok");
+    mixed.set("blob", std::string(kEventPayloadMax * 4, 'y'));
+    auto ev3 = store.append_event(item.id, "agent.message", mixed);
+    CHECK(ev3.truncated);
+    CHECK(static_cast<int>(ev3.data.dump().size()) <= kEventPayloadMax + 128);
 
     auto with_ctx = store.create("work", "do it", "", false, "/tmp/work", "demo-project");
     auto loaded2 = store.load(with_ctx.id);
