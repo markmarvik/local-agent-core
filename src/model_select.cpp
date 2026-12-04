@@ -150,11 +150,13 @@ bool load_from_llm(HttpTransport* transport, const LlmClient::Options& llm_opts,
 }
 
 long long env_positive(const char* name, long long fallback) {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return fallback;
+    const char* e = std::getenv(name);
+    if (!e || !*e) return fallback;
     try {
-        long long n = std::stoll(v);
-        if (n > 0) return n;
+        std::size_t used = 0;
+        std::string v(e);
+        long long n = std::stoll(v, &used);
+        if (used == v.size() && n > 0) return n;
     } catch (...) {
     }
     return fallback;
