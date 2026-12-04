@@ -224,10 +224,10 @@ Task model:
   currently served at `/v1/models` when the selected id is not in that list.
 - `thinking: false` turns Pi thinking off for this task (`--thinking off`), overriding
   `LAC_PI_THINKING`. Omitted or `true` keeps the process default.
-- `max_calls` is an optional per-task cap on counted model calls (default `LAC_TASK_MAX_CALLS`, 256).
-- `max_prompt_tokens` is an optional per-task cap on cumulative prompt tokens (default
-  `LAC_TASK_MAX_PROMPT_TOKENS`, 1500000). Hitting either cap fails the task with `code`
-  `budget_exceeded` and emits an `error` event with that code.
+- `max_calls` is an optional per-task value for counted model calls (default `LAC_TASK_MAX_CALLS`, 256).
+  It is stored on the task and does not fail the task.
+- `max_prompt_tokens` is an optional per-task value for cumulative prompt tokens (default
+  `LAC_TASK_MAX_PROMPT_TOKENS`, 1500000). It is stored on the task and does not fail the task.
 - `max_tokens` is an optional per-call completion cap sent as `max_tokens` in each chat body.
   It overrides `LAC_LLM_MAX_TOKENS`. When neither is set, the field is omitted.
 - `schedule_id` is set when a schedule fires the task, otherwise `null`.
@@ -651,8 +651,8 @@ Environment (never print secret values):
 - `LAC_COMPANION_URL` — companion base URL used to load `GET /api/pi/models` when selecting a model
 - `LAC_COMPANION_TOKEN` — optional bearer token for that request
 - `LAC_PI_MODELS` — Pi `models.json` used when the companion cannot be reached
-- `LAC_TASK_MAX_CALLS` — default per-task call cap (256)
-- `LAC_TASK_MAX_PROMPT_TOKENS` — default per-task cumulative prompt-token cap (1500000)
+- `LAC_TASK_MAX_CALLS` — default stored per-task call value (256); does not fail the task
+- `LAC_TASK_MAX_PROMPT_TOKENS` — default stored per-task cumulative prompt-token value (1500000); does not fail the task
 - `LAC_LLM_MAX_TOKENS` — optional `max_tokens` sent on each LLM chat request
 - `LAC_CONTEXT_LEN` — context window when the server reports none, cap otherwise
 - `LAC_COMPACT_AT` — override compaction threshold (tokens)

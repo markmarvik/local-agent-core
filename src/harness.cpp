@@ -7,7 +7,6 @@
 #include "agent.hpp"
 #include "api_limits.hpp"
 #include "model_check.hpp"
-#include "model_select.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -401,22 +400,6 @@ void fail_item(TaskStore& store, WorkItem& item, const std::string& err, const s
     store.append_event(item.id, "task.state", ts);
 }
 
-bool budget_hit(const WorkItem& item, std::string& why) {
-    long long calls_cap = effective_max_calls(item.max_calls);
-    long long tok_cap = effective_max_prompt_tokens(item.max_prompt_tokens);
-    long long calls = item.usage_totals.calls;
-    long long prompt = item.usage_totals.prompt_tokens.value_or(0);
-    if (calls_cap > 0 && calls >= calls_cap) {
-        why = "call budget exceeded";
-        return true;
-    }
-    if (tok_cap > 0 && prompt >= tok_cap) {
-        why = "prompt token budget exceeded";
-        return true;
-    }
-    return false;
-}
-
 void checkpoint(TaskStore& store, WorkItem& item, HarnessState& st, const std::string& summary) {
     Checkpoint ck;
     ck.seq = item.checkpoint ? item.checkpoint->seq + 1 : 1;
@@ -467,11 +450,6 @@ bool record_turn_usage(TaskStore& store, WorkItem& item, LlmUsage u, const std::
     store.record_llm_usage(item, std::move(u));
     auto fresh = store.load(item.id);
     if (fresh) item = *fresh;
-    std::string why;
-    if (item.state != "failed" && item.state != "canceled" && budget_hit(item, why)) {
-        fail_item(store, item, why, "budget_exceeded");
-        return false;
-    }
     return item.state != "failed";
 }
 
