@@ -17,6 +17,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "model_select.hpp"
 #include "run_cmd.hpp"
 #include "web_server.hpp"
 
@@ -357,6 +358,22 @@ static void test_llm_client_bad_url_throws_llm_error() {
         CHECK_EQ(e.code(), std::string("invalid_url"));
     }
     CHECK(saw_llm_error2);
+}
+
+static void test_llm_client_deep_json_throws_llm_error() {
+    auto m = make_mock();
+    auto llm = make_client(m);
+    std::string deep(1000000, '[');
+    deep += std::string(1000000, ']');
+    m->queue.push_back({200, deep});
+    bool saw_llm_error = false;
+    try {
+        llm->chat({{"user", "hi"}});
+    } catch (const LlmError& e) {
+        saw_llm_error = true;
+        CHECK_EQ(e.code(), std::string("invalid_response"));
+    }
+    CHECK(saw_llm_error);
 }
 
 // ---- Agent ------------------------------------------------------------------
@@ -839,6 +856,7 @@ int main() {
     test_llm_client_api_key_header();
     test_llm_client_non_json_throws();
     test_llm_client_bad_url_throws_llm_error();
+    test_llm_client_deep_json_throws_llm_error();
     test_agent_turn_and_events();
     test_agent_compaction();
     test_agent_failure_rolls_back();
@@ -857,6 +875,7 @@ int main() {
     test_cron_parse_and_next();
     test_cron_dst();
     test_git_diff_since_rename();
+    test_model_catalog_deep_json_rejected();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";

@@ -76,6 +76,25 @@ bool looks_like_sse(const std::string& s) {
     return false;
 }
 
+bool json_nesting_ok(const std::string& s) {
+    int depth = 0;
+    bool in_str = false;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (in_str) {
+            if (c == '\\') ++i;
+            else if (c == '"') in_str = false;
+        } else if (c == '"') {
+            in_str = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > 64) return false;
+        } else if (c == ']' || c == '}') {
+            --depth;
+        }
+    }
+    return true;
+}
+
 std::string first_token_text(const Json& j) {
     const Json& choices = j.at("choices");
     if (!choices.is_array() || choices.size() == 0) return {};
@@ -167,6 +186,10 @@ struct StreamAcc {
             return;
         }
         if (data == "[DONE]") {
+            data.clear();
+            return;
+        }
+        if (!json_nesting_ok(data)) {
             data.clear();
             return;
         }
@@ -448,6 +471,8 @@ LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) 
         if (out.content.empty() && looks_like_sse(resp->body) && acc.content.empty())
             fail("bad response shape: missing choices", "invalid_response");
         if (out.content.empty() && !looks_like_sse(resp->body)) {
+            if (!json_nesting_ok(resp->body))
+                fail("upstream LLM returned non-JSON body: nesting too deep", "invalid_response");
             Json j;
             try {
                 j = Json::parse(resp->body);
@@ -463,6 +488,8 @@ LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) 
     }
 
     if (resp->status == 200) {
+        if (!json_nesting_ok(resp->body))
+            fail("upstream LLM returned non-JSON body: nesting too deep", "invalid_response");
         Json j;
         try {
             j = Json::parse(resp->body);
@@ -489,6 +516,8 @@ LlmChatResult LlmClient::chat_detailed(const std::vector<LlmMessage>& messages) 
         fail("upstream LLM unreachable or busy: " + host + ":" + std::to_string(port), "unreachable");
     if (fallback->status != 200)
         fail("upstream LLM returned HTTP " + std::to_string(fallback->status), "http_error");
+    if (!json_nesting_ok(fallback->body))
+        fail("upstream LLM returned non-JSON body: nesting too deep", "invalid_response");
     Json j;
     try {
         j = Json::parse(fallback->body);
