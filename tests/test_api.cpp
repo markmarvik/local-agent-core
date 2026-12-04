@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <map>
+#include <sqlite3.h>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -32,6 +33,7 @@
 #include "git_work.hpp"
 #include "run_cmd.hpp"
 #include "schedule_store.hpp"
+#include "session_store.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
@@ -380,6 +382,15 @@ static void test_task_store() {
     big.set("text", huge);
     auto ev2 = store.append_event(item.id, "agent.message", big);
     CHECK(ev2.truncated);
+    CHECK(ev2.data.contains("text"));
+    CHECK(static_cast<int>(ev2.data.at("text").as_string().size()) <= kEventPayloadMax);
+
+    Json mixed = Json::object();
+    mixed.set("text", "ok");
+    mixed.set("blob", std::string(kEventPayloadMax * 4, 'y'));
+    auto ev3 = store.append_event(item.id, "agent.message", mixed);
+    CHECK(ev3.truncated);
+    CHECK(static_cast<int>(ev3.data.dump().size()) <= kEventPayloadMax + 128);
 
     auto with_ctx = store.create("work", "do it", "", false, "/tmp/work", "demo-project");
     auto loaded2 = store.load(with_ctx.id);
@@ -2039,6 +2050,124 @@ static LlmUsage pi_usage(const std::string& id, long long prompt, long long comp
     return u;
 }
 
+static void test_session_search_empty_db() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    struct stat stb{};
+    CHECK_EQ(::stat((dir + "/sessions.db").c_str(), &stb), 0);
+    CHECK_EQ(static_cast<int>(stb.st_mode & 0777), 0600);
+    CHECK(store.list().empty());
+    CHECK(!store.load("s1").has_value());
+    CHECK(search_sessions(store, "anything").empty());
+    CHECK(search_sessions(store, "").empty());
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_single_match() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s1", "deploy pipeline", "ran the deploy pipeline for payments");
+    store.upsert("s2", "lunch", "made a sandwich for lunch");
+    auto hits = search_sessions(store, "deploy");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) {
+        CHECK_EQ(hits[0].id, std::string("s1"));
+        CHECK_EQ(hits[0].title, std::string("deploy pipeline"));
+    }
+    auto by_word = search_sessions(store, "sandwich");
+    CHECK_EQ(by_word.size(), std::size_t(1));
+    if (by_word.size() == 1) CHECK_EQ(by_word[0].id, std::string("s2"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_ranking() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s-heavy", "zebra notes", "zebra zebra zebra");
+    store.upsert("s-light", "plain notes", "one zebra walks by");
+    store.upsert("s-title-only", "zebra only in title", "no terms at all");
+    store.upsert("s-none", "other", "unrelated words here");
+    auto hits = search_sessions(store, "zebra", 10);
+    CHECK_EQ(hits.size(), std::size_t(3));
+    if (hits.size() == 3) {
+        CHECK_EQ(hits[0].id, std::string("s-heavy"));
+        CHECK(hits[0].rank < hits[1].rank);
+        CHECK(hits[1].rank < hits[2].rank);
+    }
+    auto top = search_sessions(store, "zebra", 1);
+    CHECK_EQ(top.size(), std::size_t(1));
+    if (top.size() == 1) CHECK_EQ(top[0].id, std::string("s-heavy"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_no_match() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s1", "first title", "alpha beta gamma");
+    store.upsert("s2", "second title", "delta epsilon zeta");
+    CHECK(search_sessions(store, "quixotic").empty());
+    bool threw = false;
+    try {
+        search_sessions(store, "a\"");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_sync_on_update() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s1", "alpha beta", "old gamma text");
+    CHECK_EQ(search_sessions(store, "alpha").size(), std::size_t(1));
+    CHECK_EQ(search_sessions(store, "gamma").size(), std::size_t(1));
+    store.upsert("s1", "beta delta", "brand new text");
+    CHECK(search_sessions(store, "alpha").empty());
+    CHECK(search_sessions(store, "old").empty());
+    auto hits = search_sessions(store, "delta");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) CHECK_EQ(hits[0].title, std::string("beta delta"));
+    auto loaded = store.load("s1");
+    CHECK(loaded.has_value());
+    if (loaded) CHECK_EQ(loaded->content, std::string("brand new text"));
+    CHECK(store.remove("s1"));
+    CHECK(search_sessions(store, "delta").empty());
+    CHECK(search_sessions(store, "beta").empty());
+    CHECK(!store.load("s1").has_value());
+    CHECK(!store.remove("s1"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_migration_backfill() {
+    std::string dir = tmpdir();
+    std::string dbpath = dir + "/sessions.db";
+    sqlite3* raw = nullptr;
+    CHECK_EQ(sqlite3_open(dbpath.c_str(), &raw), SQLITE_OK);
+    if (raw) {
+        CHECK_EQ(sqlite3_exec(
+                     raw,
+                     "CREATE TABLE sessions(rowid INTEGER PRIMARY KEY AUTOINCREMENT, "
+                     "id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, content TEXT NOT NULL, "
+                     "updated_ms INTEGER NOT NULL); "
+                     "INSERT INTO sessions(id, title, content, updated_ms) "
+                     "VALUES('s1', 'backfill title', 'backfill body text', 1);",
+                     nullptr, nullptr, nullptr),
+               SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    SessionStore store(dir);
+    auto hits = search_sessions(store, "backfill");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) {
+        CHECK_EQ(hits[0].id, std::string("s1"));
+        CHECK_EQ(hits[0].title, std::string("backfill title"));
+    }
+    auto loaded = store.load("s1");
+    CHECK(loaded.has_value());
+    std::filesystem::remove_all(dir);
+}
+
 static const char* kPlanABC =
     R"JSON({"choices":[{"message":{"role":"assistant","content":"{\"summary\":\"plan\",\"plan\":[{\"id\":\"a\",\"role\":\"code\",\"prompt\":\"step a\"},{\"id\":\"b\",\"role\":\"code\",\"prompt\":\"step b\"},{\"id\":\"c\",\"role\":\"code\",\"prompt\":\"step c\"}]}"}}]})JSON";
 
@@ -3336,6 +3465,25 @@ static void test_supervisor_redirect_pause_stop() {
     CHECK(!result_ev);
 }
 
+static void test_supervisor_pause_failure_cancels_task() {
+    set_paused_fail_for_test(true);
+    std::vector<std::string> pause = {R"({"decision":"pause","reason":"needs a human look"})"};
+    auto ok_fail = run_supervised(kTwoStepPlan, pause);
+    auto bad_fail = run_supervised(kTwoStepPlan, pause, true, 1);
+    clear_paused_fail_for_test();
+    for (const auto& r : {ok_fail, bad_fail}) {
+        CHECK_EQ(r.rc, 0);
+        CHECK_EQ(r.item.state, std::string("canceled"));
+        CHECK_EQ(r.item.error, std::string("pause failed"));
+        CHECK_EQ(r.resumes, 0);
+        CHECK_EQ(r.pi_prompts.size(), static_cast<std::size_t>(1));
+        bool saw_cancel = false;
+        for (const auto& e : r.events)
+            if (e.type == "task.state" && e.data.at("state").as_string() == "canceled") saw_cancel = true;
+        CHECK(saw_cancel);
+    }
+}
+
 static void test_supervisor_malformed_and_capability() {
     auto mf = run_supervised(kTwoStepPlan, {"Looks fine to me, keep going!", R"({"decision":"continue","reason":"ok"})"});
     CHECK_EQ(mf.item.state, std::string("done"));
@@ -3580,6 +3728,7 @@ static void test_health_features_and_state() {
     CHECK(std::find(got.begin(), got.end(), "rerun") != got.end());
     CHECK(std::find(got.begin(), got.end(), "attachments") != got.end());
     CHECK(std::find(got.begin(), got.end(), "model_select") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "plan") != got.end());
 
     r = e.call("GET", "/api/v1/state", "");
     CHECK_EQ(r.status, 200);
@@ -3913,6 +4062,108 @@ static void test_schedules_crud_and_fire() {
 
     r = e.call("POST", "/api/v1/schedules/smissing/update", "{}");
     CHECK_EQ(r.status, 404);
+}
+
+static void test_schedule_breakdown_and_plan() {
+    TzGuardApi tz;
+    ClockGuard clock;
+    PitabEnv e;
+    set_now_ms_for_test(local_ms_api(2026, 1, 15, 9, 0));
+
+    auto r = e.call("POST", "/api/v1/schedules",
+                    "{\"title\":\"Morning\",\"prompt\":\"do digest\",\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    std::string sid = s.at("id").as_string();
+    CHECK(ScheduleStore::valid_id(sid));
+    CHECK(s.at("goal").is_string());
+    CHECK_EQ(s.at("goal").as_string(), std::string(""));
+    CHECK(s.at("gate").is_null());
+    CHECK(s.at("depends_on").is_array());
+    CHECK_EQ(s.at("depends_on").size(), 0u);
+    CHECK(s.at("agents").is_array());
+    CHECK_EQ(s.at("agents").size(), 0u);
+
+    std::string path = e.dir + "/schedules/" + sid + ".json";
+    std::string raw;
+    {
+        std::ifstream in(path, std::ios::binary);
+        in.seekg(0, std::ios::end);
+        raw.resize(static_cast<std::size_t>(in.tellg()));
+        in.seekg(0, std::ios::beg);
+        if (!raw.empty()) in.read(&raw[0], static_cast<std::streamsize>(raw.size()));
+    }
+    Json stored = Json::parse(raw);
+    CHECK(stored.at("goal").is_string());
+    CHECK(stored.at("gate").is_null());
+    CHECK(stored.at("depends_on").is_array());
+    CHECK(stored.at("agents").is_array());
+
+    stored.set("goal", "ship the digest");
+    Json gate = Json::object();
+    gate.set("kind", "human");
+    gate.set("approver", "mark");
+    stored.set("gate", gate);
+    Json deps = Json::array();
+    deps.push_back(Json("collect-news"));
+    deps.push_back(Json("fetch-weather"));
+    stored.set("depends_on", deps);
+    Json agents = Json::array();
+    Json writer = Json::object();
+    writer.set("id", "writer");
+    writer.set("role", "code");
+    agents.push_back(writer);
+    stored.set("agents", agents);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << stored.dump(2);
+    }
+
+    r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    Json list = Json::parse(r.body);
+    CHECK_EQ(list.at("schedules").size(), 1u);
+    Json got = list.at("schedules").at(0);
+    CHECK_EQ(got.at("id").as_string(), sid);
+    CHECK_EQ(got.at("goal").as_string(), std::string("ship the digest"));
+    CHECK_EQ(got.at("gate").at("kind").as_string(), std::string("human"));
+    CHECK_EQ(got.at("depends_on").size(), 2u);
+    CHECK_EQ(got.at("depends_on").at(0).as_string(), std::string("collect-news"));
+    CHECK_EQ(got.at("agents").at(0).at("role").as_string(), std::string("code"));
+
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    Json plan = Json::parse(r.body);
+    CHECK(plan.at("plan").is_object());
+    CHECK_EQ(plan.at("plan").at("id").as_string(), sid);
+    CHECK_EQ(plan.at("plan").at("goal").as_string(), std::string("ship the digest"));
+    CHECK_EQ(plan.at("plan").at("gate").at("approver").as_string(), std::string("mark"));
+    CHECK_EQ(plan.at("plan").at("depends_on").at(1).as_string(), std::string("fetch-weather"));
+    CHECK_EQ(plan.at("plan").at("agents").at(0).at("id").as_string(), std::string("writer"));
+    CHECK_EQ(plan.at("plan").at("title").as_string(), std::string("Morning"));
+    CHECK_EQ(plan.at("plan").at("prompt").as_string(), std::string("do digest"));
+    CHECK_EQ(plan.at("plan").at("cron").as_string(), std::string("0 10 * * *"));
+    CHECK_EQ(plan.at("plan").at("next_run_ms").as_int(), local_ms_api(2026, 1, 15, 10, 0));
+
+    auto r2 = e.call("POST", "/api/v1/schedules",
+                     "{\"title\":\"Noon\",\"prompt\":\"lunch\",\"cron\":\"0 11 * * *\"}");
+    CHECK_EQ(r2.status, 201);
+    std::string sid2 = Json::parse(r2.body).at("id").as_string();
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("plan").at("id").as_string(), sid);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/pause", "{}");
+    CHECK_EQ(r.status, 200);
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("plan").at("id").as_string(), sid2);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid2 + "/pause", "{}");
+    CHECK_EQ(r.status, 200);
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    CHECK(Json::parse(r.body).at("plan").is_null());
 }
 
 static void test_task_attachments() {
@@ -4309,6 +4560,12 @@ int main() {
     test_serve_endpoint_submit();
     test_pi_session_usage();
     test_pi_session_budget();
+    test_session_search_empty_db();
+    test_session_search_single_match();
+    test_session_search_ranking();
+    test_session_search_no_match();
+    test_session_search_sync_on_update();
+    test_session_search_migration_backfill();
     test_pi_step_cap();
     test_llm_semaphore();
     test_stable_prefix();
@@ -4324,6 +4581,7 @@ int main() {
     test_supervisor_retry_guidance();
     test_supervisor_retry_cap();
     test_supervisor_redirect_pause_stop();
+    test_supervisor_pause_failure_cancels_task();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
     test_panel_spec_and_cli();
@@ -4335,6 +4593,7 @@ int main() {
     test_task_rerun();
     test_task_diff();
     test_schedules_crud_and_fire();
+    test_schedule_breakdown_and_plan();
     test_task_attachments();
     test_usage_updates_after_each_call();
     test_git_ignores_hooks_aliases_and_external();

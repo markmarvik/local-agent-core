@@ -20,6 +20,10 @@ struct Schedule {
     bool enabled = true;
     bool require_approval = false;
     std::string model;
+    std::string goal;
+    Json gate;
+    std::vector<std::string> depends_on;
+    std::vector<Json> agents;
     long long next_run_ms = 0;
     long long last_run_ms = 0;
     std::string last_task_id;

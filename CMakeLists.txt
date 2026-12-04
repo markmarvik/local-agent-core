@@ -22,10 +22,12 @@ add_library(lac_core
   src/run_cmd.cpp
   src/git_work.cpp
   src/schedule_store.cpp
-  src/model_select.cpp)
+  src/model_select.cpp
+  src/session_store.cpp)
 target_include_directories(lac_core PUBLIC include)
 find_package(Threads REQUIRED)
-target_link_libraries(lac_core PUBLIC Threads::Threads)
+find_package(SQLite3 REQUIRED)
+target_link_libraries(lac_core PUBLIC Threads::Threads SQLite::SQLite3)
 
 add_executable(local-agent-core src/main.cpp)
 target_link_libraries(local-agent-core PRIVATE lac_core)

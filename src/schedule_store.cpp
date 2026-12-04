@@ -92,6 +92,14 @@ Json ScheduleStore::to_json(const Schedule& s) const {
     j.set("enabled", s.enabled);
     j.set("require_approval", s.require_approval);
     j.set("model", s.model);
+    j.set("goal", s.goal);
+    j.set("gate", s.gate);
+    Json deps = Json::array();
+    for (const auto& d : s.depends_on) deps.push_back(Json(d));
+    j.set("depends_on", std::move(deps));
+    Json agents = Json::array();
+    for (const auto& a : s.agents) agents.push_back(a);
+    j.set("agents", std::move(agents));
     j.set("next_run_ms", s.next_run_ms);
     j.set("last_run_ms", s.last_run_ms);
     j.set("last_task_id", s.last_task_id);
@@ -111,6 +119,18 @@ Schedule ScheduleStore::from_json(const Json& j) const {
     s.enabled = j.at("enabled").as_bool(true);
     s.require_approval = j.at("require_approval").as_bool(false);
     s.model = j.at("model").as_string();
+    s.goal = j.at("goal").as_string();
+    if (j.at("gate").is_object()) s.gate = j.at("gate");
+    const Json& deps = j.at("depends_on");
+    if (deps.is_array()) {
+        for (std::size_t i = 0; i < deps.size(); ++i)
+            if (deps.at(i).is_string()) s.depends_on.push_back(deps.at(i).as_string());
+    }
+    const Json& agents = j.at("agents");
+    if (agents.is_array()) {
+        for (std::size_t i = 0; i < agents.size(); ++i)
+            if (agents.at(i).is_object()) s.agents.push_back(agents.at(i));
+    }
     s.next_run_ms = j.at("next_run_ms").as_int();
     s.last_run_ms = j.at("last_run_ms").as_int();
     s.last_task_id = j.at("last_task_id").as_string();
@@ -136,6 +156,14 @@ Json ScheduleStore::public_json(const Schedule& s) const {
         j.set("model", nullptr);
     else
         j.set("model", s.model);
+    j.set("goal", s.goal);
+    j.set("gate", s.gate);
+    Json deps = Json::array();
+    for (const auto& d : s.depends_on) deps.push_back(Json(d));
+    j.set("depends_on", std::move(deps));
+    Json agents = Json::array();
+    for (const auto& a : s.agents) agents.push_back(a);
+    j.set("agents", std::move(agents));
     j.set("next_run_ms", s.next_run_ms);
     if (s.last_run_ms == 0)
         j.set("last_run_ms", nullptr);

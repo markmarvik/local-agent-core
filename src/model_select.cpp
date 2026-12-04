@@ -24,7 +24,7 @@ bool valid_model_id_shape(const std::string& id) {
     if (id.empty() || id.size() > 80) return false;
     if (id == "." || id == "..") return false;
     for (unsigned char c : id) {
-        if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/')) return false;
+        if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/' || c == ':')) return false;
     }
     if (id.find("..") != std::string::npos) return false;
     return true;
@@ -150,11 +150,13 @@ bool load_from_llm(HttpTransport* transport, const LlmClient::Options& llm_opts,
 }
 
 long long env_positive(const char* name, long long fallback) {
-    const char* v = std::getenv(name);
-    if (!v || !*v) return fallback;
+    const char* e = std::getenv(name);
+    if (!e || !*e) return fallback;
     try {
-        long long n = std::stoll(v);
-        if (n > 0) return n;
+        std::size_t used = 0;
+        std::string v(e);
+        long long n = std::stoll(v, &used);
+        if (used == v.size() && n > 0) return n;
     } catch (...) {
     }
     return fallback;
