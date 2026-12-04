@@ -3719,6 +3719,7 @@ static void test_health_features_and_state() {
     CHECK(std::find(got.begin(), got.end(), "rerun") != got.end());
     CHECK(std::find(got.begin(), got.end(), "attachments") != got.end());
     CHECK(std::find(got.begin(), got.end(), "model_select") != got.end());
+    CHECK(std::find(got.begin(), got.end(), "plan") != got.end());
 
     r = e.call("GET", "/api/v1/state", "");
     CHECK_EQ(r.status, 200);
@@ -4052,6 +4053,108 @@ static void test_schedules_crud_and_fire() {
 
     r = e.call("POST", "/api/v1/schedules/smissing/update", "{}");
     CHECK_EQ(r.status, 404);
+}
+
+static void test_schedule_breakdown_and_plan() {
+    TzGuardApi tz;
+    ClockGuard clock;
+    PitabEnv e;
+    set_now_ms_for_test(local_ms_api(2026, 1, 15, 9, 0));
+
+    auto r = e.call("POST", "/api/v1/schedules",
+                    "{\"title\":\"Morning\",\"prompt\":\"do digest\",\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    std::string sid = s.at("id").as_string();
+    CHECK(ScheduleStore::valid_id(sid));
+    CHECK(s.at("goal").is_string());
+    CHECK_EQ(s.at("goal").as_string(), std::string(""));
+    CHECK(s.at("gate").is_null());
+    CHECK(s.at("depends_on").is_array());
+    CHECK_EQ(s.at("depends_on").size(), 0u);
+    CHECK(s.at("agents").is_array());
+    CHECK_EQ(s.at("agents").size(), 0u);
+
+    std::string path = e.dir + "/schedules/" + sid + ".json";
+    std::string raw;
+    {
+        std::ifstream in(path, std::ios::binary);
+        in.seekg(0, std::ios::end);
+        raw.resize(static_cast<std::size_t>(in.tellg()));
+        in.seekg(0, std::ios::beg);
+        if (!raw.empty()) in.read(&raw[0], static_cast<std::streamsize>(raw.size()));
+    }
+    Json stored = Json::parse(raw);
+    CHECK(stored.at("goal").is_string());
+    CHECK(stored.at("gate").is_null());
+    CHECK(stored.at("depends_on").is_array());
+    CHECK(stored.at("agents").is_array());
+
+    stored.set("goal", "ship the digest");
+    Json gate = Json::object();
+    gate.set("kind", "human");
+    gate.set("approver", "mark");
+    stored.set("gate", gate);
+    Json deps = Json::array();
+    deps.push_back(Json("collect-news"));
+    deps.push_back(Json("fetch-weather"));
+    stored.set("depends_on", deps);
+    Json agents = Json::array();
+    Json writer = Json::object();
+    writer.set("id", "writer");
+    writer.set("role", "code");
+    agents.push_back(writer);
+    stored.set("agents", agents);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << stored.dump(2);
+    }
+
+    r = e.call("GET", "/api/v1/schedules", "");
+    CHECK_EQ(r.status, 200);
+    Json list = Json::parse(r.body);
+    CHECK_EQ(list.at("schedules").size(), 1u);
+    Json got = list.at("schedules").at(0);
+    CHECK_EQ(got.at("id").as_string(), sid);
+    CHECK_EQ(got.at("goal").as_string(), std::string("ship the digest"));
+    CHECK_EQ(got.at("gate").at("kind").as_string(), std::string("human"));
+    CHECK_EQ(got.at("depends_on").size(), 2u);
+    CHECK_EQ(got.at("depends_on").at(0).as_string(), std::string("collect-news"));
+    CHECK_EQ(got.at("agents").at(0).at("role").as_string(), std::string("code"));
+
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    Json plan = Json::parse(r.body);
+    CHECK(plan.at("plan").is_object());
+    CHECK_EQ(plan.at("plan").at("id").as_string(), sid);
+    CHECK_EQ(plan.at("plan").at("goal").as_string(), std::string("ship the digest"));
+    CHECK_EQ(plan.at("plan").at("gate").at("approver").as_string(), std::string("mark"));
+    CHECK_EQ(plan.at("plan").at("depends_on").at(1).as_string(), std::string("fetch-weather"));
+    CHECK_EQ(plan.at("plan").at("agents").at(0).at("id").as_string(), std::string("writer"));
+    CHECK_EQ(plan.at("plan").at("title").as_string(), std::string("Morning"));
+    CHECK_EQ(plan.at("plan").at("prompt").as_string(), std::string("do digest"));
+    CHECK_EQ(plan.at("plan").at("cron").as_string(), std::string("0 10 * * *"));
+    CHECK_EQ(plan.at("plan").at("next_run_ms").as_int(), local_ms_api(2026, 1, 15, 10, 0));
+
+    auto r2 = e.call("POST", "/api/v1/schedules",
+                     "{\"title\":\"Noon\",\"prompt\":\"lunch\",\"cron\":\"0 11 * * *\"}");
+    CHECK_EQ(r2.status, 201);
+    std::string sid2 = Json::parse(r2.body).at("id").as_string();
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("plan").at("id").as_string(), sid);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/pause", "{}");
+    CHECK_EQ(r.status, 200);
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("plan").at("id").as_string(), sid2);
+
+    r = e.call("POST", "/api/v1/schedules/" + sid2 + "/pause", "{}");
+    CHECK_EQ(r.status, 200);
+    r = e.call("GET", "/api/v1/plan", "");
+    CHECK_EQ(r.status, 200);
+    CHECK(Json::parse(r.body).at("plan").is_null());
 }
 
 static void test_task_attachments() {
@@ -4481,6 +4584,7 @@ int main() {
     test_task_rerun();
     test_task_diff();
     test_schedules_crud_and_fire();
+    test_schedule_breakdown_and_plan();
     test_task_attachments();
     test_usage_updates_after_each_call();
     test_git_ignores_hooks_aliases_and_external();
