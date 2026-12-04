@@ -19,7 +19,6 @@ struct WebOptions {
     std::string bind = "0.0.0.0";
     int port = 8080;
     int api_port = 18090;
-    // Optional external dashboard file; when missing, the embedded page is served.
     std::string index_path;
     int read_timeout_ms = 30000;
 };
@@ -29,11 +28,8 @@ bool bind_is_loopback(const std::string& addr);
 bool peer_name_is_loopback(int getpeer_rc, const sockaddr_in& peer);
 bool peer_name_is_loopback(int getpeer_rc, const sockaddr_storage& peer, socklen_t plen);
 
-// Built-in LAN web UI: HTTP/1.1 server over plain POSIX sockets with no
-// external web dependencies.
 class WebServer {
 public:
-    // Called after every successful chat turn (used for state persistence).
     using StateSink = std::function<void(const Json&)>;
 
     WebServer(WebOptions opts, std::shared_ptr<Agent> agent);
@@ -54,7 +50,6 @@ public:
     void set_state_sink(StateSink sink) { sink_ = std::move(sink); }
     void set_api_context(ApiContext ctx) { api_ = std::move(ctx); api_enabled_ = true; }
 
-    // The embedded single-page dashboard.
     static std::string_view embedded_page();
 
 private:
@@ -76,4 +71,4 @@ private:
     std::atomic<bool> running_{false};
 };
 
-}  // namespace la
+}

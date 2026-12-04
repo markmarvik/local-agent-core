@@ -16,8 +16,6 @@
 
 namespace la {
 
-// ---- URL helpers ----------------------------------------------------------
-
 std::string url_decode(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -71,8 +69,6 @@ void parse_http_url(const std::string& url, std::string& host, int& port, std::s
     if (host.empty()) throw std::runtime_error("missing host in URL: " + url);
 }
 
-// ---- Request parsing ------------------------------------------------------
-
 namespace {
 
 std::string lower(std::string s) {
@@ -89,7 +85,7 @@ std::string trim(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-}  // namespace
+}
 
 std::optional<std::string> HttpRequest::header(const std::string& name) const {
     std::string want = lower(name);
@@ -169,8 +165,6 @@ HttpRequest parse_request(const std::string& raw) {
     return req;
 }
 
-// ---- Response rendering ---------------------------------------------------
-
 namespace {
 
 const char* status_text(int status) {
@@ -186,7 +180,7 @@ const char* status_text(int status) {
     }
 }
 
-}  // namespace
+}
 
 HttpResponse HttpResponse::json(int status, const std::string& body) {
     HttpResponse r;
@@ -225,8 +219,6 @@ std::string HttpResponse::render() const {
     out += body;
     return out;
 }
-
-// ---- Socket transport -----------------------------------------------------
 
 namespace {
 
@@ -272,7 +264,7 @@ std::optional<std::string> read_until_headers(int fd, int timeout_ms, std::strin
     }
 }
 
-}  // namespace
+}
 
 int parse_status_line(const std::string& head) {
     std::size_t eol = head.find("\r\n");
@@ -460,4 +452,4 @@ std::optional<UpstreamResponse> SocketTransport::request_stream(
     return r;
 }
 
-}  // namespace la
+}

@@ -14,7 +14,7 @@ namespace la {
 struct SubAgent {
     std::string name;
     std::string role;
-    std::string status = "idle";  // "idle" | "active" | "done"
+    std::string status = "idle";
     long long turns = 0;
 
     Json to_json() const {
@@ -31,7 +31,7 @@ struct Task {
     long long id = 0;
     std::string name;
     std::string schedule;
-    std::string status = "pending";  // "pending" | "due" | "done"
+    std::string status = "pending";
     long long last_run_ms = 0;
 
     Json to_json() const {
@@ -48,7 +48,7 @@ struct Task {
 struct Event {
     long long id = 0;
     long long ts_ms = 0;
-    std::string type;   // "chat" | "tool" | "subagent" | "compaction" | "system"
+    std::string type;
     std::string agent;
     std::string detail;
 
@@ -77,8 +77,6 @@ struct CompactionRecord {
     long long index = 0;
 };
 
-// The "Head of Staff": owns the conversation, dispatches sub-agents,
-// tracks context usage, scheduled tasks and the live event log.
 class Agent {
 public:
     static long long now_ms();
@@ -94,11 +92,8 @@ public:
     explicit Agent(std::shared_ptr<LlmClient> llm, std::string name = "Head of Staff");
     Agent(std::shared_ptr<LlmClient> llm, std::string name, Config cfg);
 
-    // Runs one conversation turn through the LLM. Throws LlmError on any
-    // upstream problem (unreachable, busy, bad envelope).
     TurnResult run_turn(const std::string& prompt);
 
-    // Read-only views (safe to call from any thread).
     Json state_json() const;
     Json events_json(long long since_id) const;
     long long last_event_id() const;
@@ -111,7 +106,6 @@ public:
     void compact_now();
     std::vector<CompactionRecord> take_compactions();
 
-    // Persistence: JSON snapshot of everything the web UI shows.
     Json export_state() const;
     void import_state(const Json& j);
 
@@ -138,4 +132,4 @@ private:
     long long estimate_history_tokens_locked() const;
 };
 
-}  // namespace la
+}
