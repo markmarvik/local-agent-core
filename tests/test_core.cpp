@@ -839,6 +839,11 @@ static void test_default_task_max_calls() {
     CHECK_EQ(env_task_max_calls(), 256LL);
     CHECK_EQ(effective_max_calls(0), 256LL);
     CHECK_EQ(effective_max_calls(8), 8LL);
+    setenv("LAC_TASK_MAX_CALLS", "8x", 1);
+    CHECK_EQ(env_task_max_calls(), 256LL);
+    setenv("LAC_TASK_MAX_CALLS", "8", 1);
+    CHECK_EQ(env_task_max_calls(), 8LL);
+    unsetenv("LAC_TASK_MAX_CALLS");
 }
 
 static void test_model_catalog_deep_json_rejected() {
