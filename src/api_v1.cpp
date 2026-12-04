@@ -102,6 +102,7 @@ HttpResponse health(ApiContext& ctx) {
     j.set("hyperqwen", std::move(hq));
     Json feats = Json::array();
     feats.push_back("schedules");
+    feats.push_back("plan");
     feats.push_back("diff");
     feats.push_back("rerun");
     feats.push_back("attachments");
@@ -352,6 +353,23 @@ HttpResponse get_schedules(ApiContext& ctx) {
     for (const auto& s : ctx.schedules->list()) arr.push_back(ctx.schedules->public_json(s));
     Json j = Json::object();
     j.set("schedules", std::move(arr));
+    return ok_json(j);
+}
+
+HttpResponse get_plan(ApiContext& ctx) {
+    if (!ctx.schedules) return missing_schedules();
+    const auto all = ctx.schedules->list();
+    const Schedule* cur = nullptr;
+    for (const auto& s : all) {
+        if (!s.enabled) continue;
+        if (!cur || (s.next_run_ms > 0 && cur->next_run_ms == 0) ||
+            (s.next_run_ms > 0 && cur->next_run_ms > 0 &&
+             (s.next_run_ms < cur->next_run_ms ||
+              (s.next_run_ms == cur->next_run_ms && s.updated_ms > cur->updated_ms))))
+            cur = &s;
+    }
+    Json j = Json::object();
+    j.set("plan", cur ? ctx.schedules->public_json(*cur) : nullptr);
     return ok_json(j);
 }
 
@@ -724,6 +742,7 @@ HttpResponse handle_v1(const HttpRequest& req, ApiContext& ctx) {
     if (m == "POST" && rest == "/tasks") return create_task(req, ctx);
     if (m == "GET" && rest == "/schedules") return get_schedules(ctx);
     if (m == "POST" && rest == "/schedules") return post_schedule(req, ctx);
+    if (m == "GET" && rest == "/plan") return get_plan(ctx);
     if (m == "GET" && rest == "/events")
         return api_error(415, "invalid_request", "use the SSE stream on this path");
 
