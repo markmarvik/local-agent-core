@@ -3336,6 +3336,25 @@ static void test_supervisor_redirect_pause_stop() {
     CHECK(!result_ev);
 }
 
+static void test_supervisor_pause_failure_cancels_task() {
+    set_paused_fail_for_test(true);
+    std::vector<std::string> pause = {R"({"decision":"pause","reason":"needs a human look"})"};
+    auto ok_fail = run_supervised(kTwoStepPlan, pause);
+    auto bad_fail = run_supervised(kTwoStepPlan, pause, true, 1);
+    clear_paused_fail_for_test();
+    for (const auto& r : {ok_fail, bad_fail}) {
+        CHECK_EQ(r.rc, 0);
+        CHECK_EQ(r.item.state, std::string("canceled"));
+        CHECK_EQ(r.item.error, std::string("pause failed"));
+        CHECK_EQ(r.resumes, 0);
+        CHECK_EQ(r.pi_prompts.size(), static_cast<std::size_t>(1));
+        bool saw_cancel = false;
+        for (const auto& e : r.events)
+            if (e.type == "task.state" && e.data.at("state").as_string() == "canceled") saw_cancel = true;
+        CHECK(saw_cancel);
+    }
+}
+
 static void test_supervisor_malformed_and_capability() {
     auto mf = run_supervised(kTwoStepPlan, {"Looks fine to me, keep going!", R"({"decision":"continue","reason":"ok"})"});
     CHECK_EQ(mf.item.state, std::string("done"));
@@ -4324,6 +4343,7 @@ int main() {
     test_supervisor_retry_guidance();
     test_supervisor_retry_cap();
     test_supervisor_redirect_pause_stop();
+    test_supervisor_pause_failure_cancels_task();
     test_supervisor_review_fixes();
     test_supervisor_malformed_and_capability();
     test_panel_spec_and_cli();
