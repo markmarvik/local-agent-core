@@ -308,7 +308,7 @@ std::string read_file(const std::string& path) {
     return out;
 }
 
-}  // namespace
+}
 
 std::string_view WebServer::embedded_page() {
     return kEmbeddedPage;
@@ -487,7 +487,6 @@ void WebServer::handle_conn(int fd, bool listener_is_loopback) {
 
     std::string raw;
     char buf[8192];
-    // Read until end of headers.
     for (;;) {
         auto pos = raw.find("\r\n\r\n");
         if (pos != std::string::npos) {
@@ -652,4 +651,4 @@ HttpResponse WebServer::handle(const HttpRequest& req, bool loopback, bool serve
     return HttpResponse::json(404, j.dump());
 }
 
-}  // namespace la
+}

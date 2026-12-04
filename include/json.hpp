@@ -7,7 +7,6 @@
 
 namespace la {
 
-// Minimal self-contained JSON value: parser, dumper, no external deps.
 class Json {
 public:
     enum class Type { Null, Bool, Number, String, Array, Object };
@@ -89,7 +88,6 @@ public:
 
     std::string dump(int indent = -1) const;
 
-    // Throws std::runtime_error on malformed input.
     static Json parse(const std::string& text);
 
 private:
@@ -101,4 +99,4 @@ private:
     std::vector<std::pair<std::string, Json>> obj_;
 };
 
-}  // namespace la
+}
