@@ -19,6 +19,9 @@ namespace la {
 long long process_start_time(long long pid);
 bool process_matches(long long pid, long long start);
 
+void set_paused_fail_for_test(bool fail);
+void clear_paused_fail_for_test();
+
 
 struct AgentNode {
     std::string id;

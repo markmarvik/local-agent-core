@@ -3,6 +3,7 @@
 #include "git_work.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -23,6 +24,8 @@
 namespace la {
 
 namespace {
+
+std::atomic<bool> g_paused_fail{false};
 
 constexpr const char* kStates[] = {
     "queued", "running", "waiting_approval", "done", "failed", "canceled"};
@@ -355,16 +358,12 @@ Json TaskStore::truncate_data(Json data, bool& truncated) const {
         std::string s = data.as_string().substr(0, static_cast<std::size_t>(kEventPayloadMax));
         return Json(s);
     }
-    if (data.is_object() && data.contains("text") && data.at("text").is_string()) {
-        std::string s = data.at("text").as_string();
-        if (static_cast<int>(s.size()) > kEventPayloadMax)
-            data.set("text", s.substr(0, static_cast<std::size_t>(kEventPayloadMax)));
-        return data;
-    }
-    if (data.is_object() && data.contains("summary") && data.at("summary").is_string()) {
-        std::string s = data.at("summary").as_string();
-        if (static_cast<int>(s.size()) > kEventPayloadMax)
-            data.set("summary", s.substr(0, static_cast<std::size_t>(kEventPayloadMax)));
+    if (data.is_object() &&
+        ((data.contains("text") && data.at("text").is_string()) ||
+         (data.contains("summary") && data.at("summary").is_string()))) {
+        for (const auto& kv : data.items())
+            if (kv.second.is_string() && static_cast<int>(kv.second.as_string().size()) > kEventPayloadMax)
+                data.set(kv.first, kv.second.as_string().substr(0, static_cast<std::size_t>(kEventPayloadMax)));
         return data;
     }
     Json wrap = Json::object();
@@ -915,7 +914,12 @@ bool TaskStore::request_cancel(const std::string& id) {
     return true;
 }
 
+void set_paused_fail_for_test(bool fail) { g_paused_fail.store(fail); }
+
+void clear_paused_fail_for_test() { g_paused_fail.store(false); }
+
 bool TaskStore::set_paused(const std::string& id, bool paused) {
+    if (g_paused_fail.load()) return false;
     bool ok = update_control(id, [&](WorkItem& item) {
         if (paused) {
             if (item.state != "running") return false;
