@@ -400,6 +400,18 @@ void fail_item(TaskStore& store, WorkItem& item, const std::string& err, const s
     store.append_event(item.id, "task.state", ts);
 }
 
+void cancel_item(TaskStore& store, WorkItem& item, const std::string& reason) {
+    item.state = "canceled";
+    item.error = reason;
+    item.ended_ms = TaskStore::now_ms();
+    item.updated_ms = item.ended_ms;
+    store.save(item);
+    Json ts = Json::object();
+    ts.set("state", "canceled");
+    ts.set("reason", reason);
+    store.append_event(item.id, "task.state", ts);
+}
+
 void checkpoint(TaskStore& store, WorkItem& item, HarnessState& st, const std::string& summary) {
     Checkpoint ck;
     ck.seq = item.checkpoint ? item.checkpoint->seq + 1 : 1;
@@ -1200,6 +1212,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
                     checkpoint(store, item, hst, role_name(step.role) + " failed; paused");
                     if (!store.set_paused(id, true)) {
                         canceled(store, item, g_worker_stop);
+                        if (item.state == "running") cancel_item(store, item, "pause failed");
                         return halt(&hst);
                     }
                     continue;
@@ -1228,6 +1241,7 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
             checkpoint(store, item, hst, role_name(step.role) + " finished");
             if (sd.decision == "pause" && !store.set_paused(id, true)) {
                 canceled(store, item, g_worker_stop);
+                if (item.state == "running") cancel_item(store, item, "pause failed");
                 return halt(&hst);
             }
             if (sd.decision == "stop") {
