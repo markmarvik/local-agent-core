@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <map>
+#include <sqlite3.h>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -32,6 +33,7 @@
 #include "git_work.hpp"
 #include "run_cmd.hpp"
 #include "schedule_store.hpp"
+#include "session_store.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
@@ -2034,6 +2036,124 @@ static LlmUsage pi_usage(const std::string& id, long long prompt, long long comp
     u.completion_tokens = completion;
     u.total_tokens = prompt + completion;
     return u;
+}
+
+static void test_session_search_empty_db() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    struct stat stb{};
+    CHECK_EQ(::stat((dir + "/sessions.db").c_str(), &stb), 0);
+    CHECK_EQ(static_cast<int>(stb.st_mode & 0777), 0600);
+    CHECK(store.list().empty());
+    CHECK(!store.load("s1").has_value());
+    CHECK(search_sessions(store, "anything").empty());
+    CHECK(search_sessions(store, "").empty());
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_single_match() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s1", "deploy pipeline", "ran the deploy pipeline for payments");
+    store.upsert("s2", "lunch", "made a sandwich for lunch");
+    auto hits = search_sessions(store, "deploy");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) {
+        CHECK_EQ(hits[0].id, std::string("s1"));
+        CHECK_EQ(hits[0].title, std::string("deploy pipeline"));
+    }
+    auto by_word = search_sessions(store, "sandwich");
+    CHECK_EQ(by_word.size(), std::size_t(1));
+    if (by_word.size() == 1) CHECK_EQ(by_word[0].id, std::string("s2"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_ranking() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s-heavy", "zebra notes", "zebra zebra zebra");
+    store.upsert("s-light", "plain notes", "one zebra walks by");
+    store.upsert("s-title-only", "zebra only in title", "no terms at all");
+    store.upsert("s-none", "other", "unrelated words here");
+    auto hits = search_sessions(store, "zebra", 10);
+    CHECK_EQ(hits.size(), std::size_t(3));
+    if (hits.size() == 3) {
+        CHECK_EQ(hits[0].id, std::string("s-heavy"));
+        CHECK(hits[0].rank < hits[1].rank);
+        CHECK(hits[1].rank < hits[2].rank);
+    }
+    auto top = search_sessions(store, "zebra", 1);
+    CHECK_EQ(top.size(), std::size_t(1));
+    if (top.size() == 1) CHECK_EQ(top[0].id, std::string("s-heavy"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_no_match() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s1", "first title", "alpha beta gamma");
+    store.upsert("s2", "second title", "delta epsilon zeta");
+    CHECK(search_sessions(store, "quixotic").empty());
+    bool threw = false;
+    try {
+        search_sessions(store, "a\"");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_sync_on_update() {
+    std::string dir = tmpdir();
+    SessionStore store(dir);
+    store.upsert("s1", "alpha beta", "old gamma text");
+    CHECK_EQ(search_sessions(store, "alpha").size(), std::size_t(1));
+    CHECK_EQ(search_sessions(store, "gamma").size(), std::size_t(1));
+    store.upsert("s1", "beta delta", "brand new text");
+    CHECK(search_sessions(store, "alpha").empty());
+    CHECK(search_sessions(store, "old").empty());
+    auto hits = search_sessions(store, "delta");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) CHECK_EQ(hits[0].title, std::string("beta delta"));
+    auto loaded = store.load("s1");
+    CHECK(loaded.has_value());
+    if (loaded) CHECK_EQ(loaded->content, std::string("brand new text"));
+    CHECK(store.remove("s1"));
+    CHECK(search_sessions(store, "delta").empty());
+    CHECK(search_sessions(store, "beta").empty());
+    CHECK(!store.load("s1").has_value());
+    CHECK(!store.remove("s1"));
+    std::filesystem::remove_all(dir);
+}
+
+static void test_session_search_migration_backfill() {
+    std::string dir = tmpdir();
+    std::string dbpath = dir + "/sessions.db";
+    sqlite3* raw = nullptr;
+    CHECK_EQ(sqlite3_open(dbpath.c_str(), &raw), SQLITE_OK);
+    if (raw) {
+        CHECK_EQ(sqlite3_exec(
+                     raw,
+                     "CREATE TABLE sessions(rowid INTEGER PRIMARY KEY AUTOINCREMENT, "
+                     "id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, content TEXT NOT NULL, "
+                     "updated_ms INTEGER NOT NULL); "
+                     "INSERT INTO sessions(id, title, content, updated_ms) "
+                     "VALUES('s1', 'backfill title', 'backfill body text', 1);",
+                     nullptr, nullptr, nullptr),
+               SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    SessionStore store(dir);
+    auto hits = search_sessions(store, "backfill");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) {
+        CHECK_EQ(hits[0].id, std::string("s1"));
+        CHECK_EQ(hits[0].title, std::string("backfill title"));
+    }
+    auto loaded = store.load("s1");
+    CHECK(loaded.has_value());
+    std::filesystem::remove_all(dir);
 }
 
 static const char* kPlanABC =
@@ -4306,6 +4426,12 @@ int main() {
     test_serve_endpoint_submit();
     test_pi_session_usage();
     test_pi_session_budget();
+    test_session_search_empty_db();
+    test_session_search_single_match();
+    test_session_search_ranking();
+    test_session_search_no_match();
+    test_session_search_sync_on_update();
+    test_session_search_migration_backfill();
     test_pi_step_cap();
     test_llm_semaphore();
     test_stable_prefix();

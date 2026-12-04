@@ -7,7 +7,7 @@ CXX="${CXX:-g++}"
 CXXFLAGS="-std=c++20 -O2 -Wall -Wextra -Werror -pthread"
 BUILD="build"
 CORE_SRC="src/json.cpp src/http.cpp src/llm_client.cpp src/agent.cpp src/web_server.cpp"
-CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp src/cron.cpp src/run_cmd.cpp src/git_work.cpp src/schedule_store.cpp src/model_select.cpp"
+CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp src/cron.cpp src/run_cmd.cpp src/git_work.cpp src/schedule_store.cpp src/model_select.cpp src/session_store.cpp"
 
 mkdir -p "$BUILD"
 export LAC_LLM_SLOT_DIR="$(pwd)/$BUILD/llm-slots"
@@ -15,14 +15,14 @@ unset LAC_LLM_API_KEY LAC_LLM_API_KEY_FILE
 
 echo "==> [1/7] compile local-agent-core"
 # shellcheck disable=SC2086
-$CXX $CXXFLAGS -Iinclude -o "$BUILD/local-agent-core" $CORE_SRC src/main.cpp
+$CXX $CXXFLAGS -Iinclude -o "$BUILD/local-agent-core" $CORE_SRC src/main.cpp -lsqlite3
 
 echo "==> [2/7] compile + run offline unit tests (mocked HttpTransport, no vLLM)"
 # shellcheck disable=SC2086
-$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_core" tests/test_core.cpp $CORE_SRC
+$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_core" tests/test_core.cpp $CORE_SRC -lsqlite3
 "$BUILD/test_core"
 # shellcheck disable=SC2086
-$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_api" tests/test_api.cpp $CORE_SRC
+$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_api" tests/test_api.cpp $CORE_SRC -lsqlite3
 "$BUILD/test_api"
 
 echo "==> [3/7] index.html is in sync with the embedded dashboard"
