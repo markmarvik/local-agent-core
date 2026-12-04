@@ -29,6 +29,7 @@ void append_utf8(std::string& out, unsigned cp) {
 struct Parser {
     const std::string& s;
     std::size_t i = 0;
+    int depth = 0;
 
     explicit Parser(const std::string& text) : s(text) {}
 
@@ -134,27 +135,34 @@ struct Parser {
 
     Json parse_array() {
         expect('[');
+        if (++depth > 64) fail("nesting exceeds 64 levels");
         Json j = Json::array();
         skip_ws();
         if (peek() == ']') {
             get();
+            --depth;
             return j;
         }
         for (;;) {
             j.push_back(parse_value());
             skip_ws();
             char c = get();
-            if (c == ']') return j;
+            if (c == ']') {
+                --depth;
+                return j;
+            }
             if (c != ',') fail("expected ',' or ']'");
         }
     }
 
     Json parse_object() {
         expect('{');
+        if (++depth > 64) fail("nesting exceeds 64 levels");
         Json j = Json::object();
         skip_ws();
         if (peek() == '}') {
             get();
+            --depth;
             return j;
         }
         for (;;) {
@@ -166,7 +174,10 @@ struct Parser {
             j.set(key, parse_value());
             skip_ws();
             char c = get();
-            if (c == '}') return j;
+            if (c == '}') {
+                --depth;
+                return j;
+            }
             if (c != ',') fail("expected ',' or '}'");
         }
     }

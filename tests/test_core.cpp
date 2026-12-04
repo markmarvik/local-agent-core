@@ -17,6 +17,7 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "llm_client.hpp"
+#include "model_select.hpp"
 #include "run_cmd.hpp"
 #include "web_server.hpp"
 
@@ -148,6 +149,22 @@ static void test_json_parse_errors() {
     CHECK_THROWS(Json::parse("1 2"));
     CHECK_THROWS(Json::parse("\"unterminated"));
     CHECK_THROWS(Json::parse("{'a':1}"));
+    std::string ok64(64, '[');
+    ok64 += std::string(64, ']');
+    Json::parse(ok64);
+    std::string deep65(65, '[');
+    deep65 += std::string(65, ']');
+    CHECK_THROWS(Json::parse(deep65));
+    std::string ok_obj;
+    for (int i = 0; i < 64; ++i) ok_obj += "{\"a\":";
+    ok_obj += "1";
+    for (int i = 0; i < 64; ++i) ok_obj += "}";
+    Json::parse(ok_obj);
+    std::string deep_obj;
+    for (int i = 0; i < 65; ++i) deep_obj += "{\"a\":";
+    deep_obj += "1";
+    for (int i = 0; i < 65; ++i) deep_obj += "}";
+    CHECK_THROWS(Json::parse(deep_obj));
 }
 
 static void test_json_unicode_escapes() {
@@ -857,6 +874,7 @@ int main() {
     test_cron_parse_and_next();
     test_cron_dst();
     test_git_diff_since_rename();
+    test_model_catalog_deep_json_rejected();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";
