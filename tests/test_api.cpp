@@ -4154,6 +4154,58 @@ static void test_schedule_breakdown_and_plan() {
     CHECK(Json::parse(r.body).at("plan").is_null());
 }
 
+static void test_schedule_get_single() {
+    TzGuardApi tz;
+    ClockGuard clock;
+    PitabEnv e;
+    long long t0 = local_ms_api(2026, 1, 15, 9, 0);
+    set_now_ms_for_test(t0);
+    auto r = e.call("POST", "/api/v1/schedules",
+                    "{\"title\":\"Morning\",\"prompt\":\"do digest\",\"cron\":\"0 10 * * *\",\"cwd\":\"/tmp/work\","
+                    "\"require_approval\":true}");
+    CHECK_EQ(r.status, 201);
+    Json s = Json::parse(r.body);
+    std::string sid = s.at("id").as_string();
+    CHECK(ScheduleStore::valid_id(sid));
+
+    r = e.call("GET", "/api/v1/schedules/" + sid, "");
+    CHECK_EQ(r.status, 200);
+    Json g = Json::parse(r.body);
+    CHECK_EQ(g.at("id").as_string(), sid);
+    CHECK_EQ(g.at("title").as_string(), std::string("Morning"));
+    CHECK_EQ(g.at("prompt").as_string(), std::string("do digest"));
+    CHECK_EQ(g.at("cron").as_string(), std::string("0 10 * * *"));
+    CHECK_EQ(g.at("cwd").as_string(), std::string("/tmp/work"));
+    CHECK(g.at("enabled").as_bool());
+    CHECK(g.at("require_approval").as_bool());
+    CHECK(g.at("model").is_null());
+    CHECK_EQ(g.at("next_run_ms").as_int(), local_ms_api(2026, 1, 15, 10, 0));
+    CHECK(g.at("last_run_ms").is_null());
+    CHECK(g.at("last_task_id").is_null());
+    CHECK(g.at("last_state").is_null());
+    CHECK_EQ(g.at("created_ms").as_int(), t0);
+    CHECK_EQ(g.at("updated_ms").as_int(), t0);
+
+    r = e.call("GET", "/api/v1/schedules/smissing1", "");
+    CHECK_EQ(r.status, 404);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_found"));
+    CHECK_EQ(Json::parse(r.body).at("error").as_string(), std::string("schedule not found"));
+
+    r = e.call("GET", "/api/v1/schedules/short", "");
+    CHECK_EQ(r.status, 404);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_found"));
+    CHECK_EQ(Json::parse(r.body).at("error").as_string(), std::string("schedule not found"));
+
+    r = e.call("GET", "/api/v1/schedules/", "");
+    CHECK_EQ(r.status, 404);
+    CHECK_EQ(Json::parse(r.body).at("code").as_string(), std::string("not_found"));
+    CHECK_EQ(Json::parse(r.body).at("error").as_string(), std::string("schedule not found"));
+
+    r = e.call("GET", "/api/v1/schedules/" + sid + "/bogus", "");
+    CHECK_EQ(r.status, 404);
+    CHECK_EQ(Json::parse(r.body).at("error").as_string(), std::string("unknown schedule path"));
+}
+
 static void test_task_attachments() {
     PitabEnv e;
     auto r = e.call("POST", "/api/v1/tasks",
@@ -4582,6 +4634,7 @@ int main() {
     test_task_diff();
     test_schedules_crud_and_fire();
     test_schedule_breakdown_and_plan();
+    test_schedule_get_single();
     test_task_attachments();
     test_usage_updates_after_each_call();
     test_git_ignores_hooks_aliases_and_external();

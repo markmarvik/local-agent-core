@@ -373,6 +373,13 @@ HttpResponse get_plan(ApiContext& ctx) {
     return ok_json(j);
 }
 
+HttpResponse get_schedule(ApiContext& ctx, const std::string& id) {
+    if (!ctx.schedules) return missing_schedules();
+    auto s = ctx.schedules->load(id);
+    if (!s) return api_error(404, "not_found", "schedule not found");
+    return ok_json(ctx.schedules->public_json(*s));
+}
+
 HttpResponse post_schedule(const HttpRequest& req, ApiContext& ctx) {
     if (!ctx.schedules) return missing_schedules();
     Json body;
@@ -774,6 +781,7 @@ HttpResponse handle_v1(const HttpRequest& req, ApiContext& ctx) {
         if (!ScheduleStore::valid_id(id)) return api_error(404, "not_found", "schedule not found");
         if (m == "POST" && (verb == "update" || verb == "pause" || verb == "resume" || verb == "delete"))
             return post_schedule_verb(req, ctx, id, verb);
+        if (m == "GET" && verb.empty()) return get_schedule(ctx, id);
         if (m == "GET") return api_error(404, "not_found", "unknown schedule path");
         return api_error(405, "method_not_allowed", "method not allowed");
     }
