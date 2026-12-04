@@ -201,7 +201,7 @@ Task model:
 ### `POST /api/v1/tasks`
 
 ```json
-{ "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false, "supervise": true, "model": "swift", "max_calls": 40, "max_tokens": 4096, "max_prompt_tokens": 1500000, "thinking": false }
+{ "title": "Summarize the notes", "prompt": "…", "parent_id": null, "cwd": "/path/to/project", "project": "local-agent-core", "require_approval": false, "supervise": true, "model": "swift", "max_calls": 256, "max_tokens": 4096, "max_prompt_tokens": 1500000, "thinking": false }
 ```
 
 - `prompt` is required (aliases: `brief`, `topic`).
@@ -224,7 +224,7 @@ Task model:
   currently served at `/v1/models` when the selected id is not in that list.
 - `thinking: false` turns Pi thinking off for this task (`--thinking off`), overriding
   `LAC_PI_THINKING`. Omitted or `true` keeps the process default.
-- `max_calls` is an optional per-task cap on counted model calls (default `LAC_TASK_MAX_CALLS`, 40).
+- `max_calls` is an optional per-task cap on counted model calls (default `LAC_TASK_MAX_CALLS`, 256).
 - `max_prompt_tokens` is an optional per-task cap on cumulative prompt tokens (default
   `LAC_TASK_MAX_PROMPT_TOKENS`, 1500000). Hitting either cap fails the task with `code`
   `budget_exceeded` and emits an `error` event with that code.
@@ -651,7 +651,7 @@ Environment (never print secret values):
 - `LAC_COMPANION_URL` — companion base URL used to load `GET /api/pi/models` when selecting a model
 - `LAC_COMPANION_TOKEN` — optional bearer token for that request
 - `LAC_PI_MODELS` — Pi `models.json` used when the companion cannot be reached
-- `LAC_TASK_MAX_CALLS` — default per-task call cap (40)
+- `LAC_TASK_MAX_CALLS` — default per-task call cap (256)
 - `LAC_TASK_MAX_PROMPT_TOKENS` — default per-task cumulative prompt-token cap (1500000)
 - `LAC_LLM_MAX_TOKENS` — optional `max_tokens` sent on each LLM chat request
 - `LAC_CONTEXT_LEN` — context window when the server reports none, cap otherwise

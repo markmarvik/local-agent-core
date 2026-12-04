@@ -812,6 +812,14 @@ static void test_cron_dst() {
     CHECK_EQ(*n, local_ms(2026, 10, 26, 2, 30, 0));
 }
 
+static void test_default_task_max_calls() {
+    unsetenv("LAC_TASK_MAX_CALLS");
+    CHECK_EQ(kDefaultTaskMaxCalls, 256LL);
+    CHECK_EQ(env_task_max_calls(), 256LL);
+    CHECK_EQ(effective_max_calls(0), 256LL);
+    CHECK_EQ(effective_max_calls(8), 8LL);
+}
+
 static void test_model_catalog_deep_json_rejected() {
     unsetenv("LAC_COMPANION_URL");
     unsetenv("ARTIXRICE_PI_MODELS");
@@ -875,6 +883,7 @@ int main() {
     test_cron_dst();
     test_git_diff_since_rename();
     test_model_catalog_deep_json_rejected();
+    test_default_task_max_calls();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";

@@ -25,7 +25,7 @@ ModelCatalog load_model_catalog(HttpTransport* transport, const LlmClient::Optio
 bool validate_model_id(const std::string& id, HttpTransport* transport, const LlmClient::Options& llm_opts,
                        std::string& err_code, std::string& err_msg);
 
-inline constexpr long long kDefaultTaskMaxCalls = 40;
+inline constexpr long long kDefaultTaskMaxCalls = 256;
 inline constexpr long long kDefaultTaskMaxPromptTokens = 1500000;
 
 long long env_task_max_calls();
