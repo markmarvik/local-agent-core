@@ -73,6 +73,7 @@ CmdResult run_cmd(const std::vector<std::string>& argv, const std::string& cwd, 
         return r;
     }
     if (pid == 0) {
+        ::setpgid(0, 0);
         ::close(out_pipe[0]);
         ::close(err_pipe[0]);
         if (::dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(127);
@@ -103,6 +104,7 @@ CmdResult run_cmd(const std::vector<std::string>& argv, const std::string& cwd, 
 
     close_pipe(out_pipe[1]);
     close_pipe(err_pipe[1]);
+    ::setpgid(pid, pid);
     r.started = true;
     set_nonblock(out_pipe[0]);
     set_nonblock(err_pipe[0]);
@@ -134,7 +136,7 @@ CmdResult run_cmd(const std::vector<std::string>& argv, const std::string& cwd, 
         }
         if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
             r.timed_out = true;
-            ::kill(pid, SIGKILL);
+            ::kill(-pid, SIGKILL);
             while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }
             done = true;
