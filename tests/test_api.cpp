@@ -4064,6 +4064,30 @@ static void test_schedules_crud_and_fire() {
     CHECK_EQ(r.status, 404);
 }
 
+static void test_schedule_json_id_cannot_escape_root() {
+    PitabEnv e;
+    auto r = e.call("POST", "/api/v1/schedules", "{\"prompt\":\"go\",\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 201);
+    std::string sid = Json::parse(r.body).at("id").as_string();
+    CHECK(ScheduleStore::valid_id(sid));
+    {
+        std::ofstream out(e.dir + "/schedules/" + sid + ".json", std::ios::binary | std::ios::trunc);
+        out << "{\"id\":\"../evil\",\"title\":\"Morning\",\"prompt\":\"go\",\"cron\":\"0 10 * * *\"}";
+    }
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/update", "{\"title\":\"New\"}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("id").as_string(), sid);
+    CHECK(!std::filesystem::exists(e.dir + "/evil.json"));
+    CHECK(std::filesystem::exists(e.dir + "/schedules/" + sid + ".json"));
+    auto got = e.schedules->load(sid);
+    CHECK(got.has_value());
+    CHECK_EQ(got->id, sid);
+    CHECK_EQ(got->title, std::string("New"));
+    auto list = e.schedules->list();
+    CHECK_EQ(list.size(), 1u);
+    CHECK_EQ(list[0].id, sid);
+}
+
 static void test_schedule_breakdown_and_plan() {
     TzGuardApi tz;
     ClockGuard clock;
@@ -4593,6 +4617,7 @@ int main() {
     test_task_rerun();
     test_task_diff();
     test_schedules_crud_and_fire();
+    test_schedule_json_id_cannot_escape_root();
     test_schedule_breakdown_and_plan();
     test_task_attachments();
     test_usage_updates_after_each_call();

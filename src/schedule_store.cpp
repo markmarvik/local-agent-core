@@ -191,7 +191,9 @@ std::optional<Schedule> ScheduleStore::load_locked(const std::string& id) const 
     std::string path = path_for(id);
     if (!std::filesystem::is_regular_file(path)) return std::nullopt;
     try {
-        return from_json(Json::parse(slurp(path)));
+        Schedule s = from_json(Json::parse(slurp(path)));
+        s.id = id;
+        return s;
     } catch (...) {
         return std::nullopt;
     }

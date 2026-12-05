@@ -942,9 +942,6 @@ static void test_model_catalog_tagged_ids() {
     std::filesystem::remove_all(dir, ec);
 }
 
-    std::filesystem::remove_all(dir, ec);
-}
-
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
