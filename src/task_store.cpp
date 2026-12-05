@@ -358,16 +358,12 @@ Json TaskStore::truncate_data(Json data, bool& truncated) const {
         std::string s = data.as_string().substr(0, static_cast<std::size_t>(kEventPayloadMax));
         return Json(s);
     }
-    if (data.is_object() && data.contains("text") && data.at("text").is_string()) {
-        std::string s = data.at("text").as_string();
-        if (static_cast<int>(s.size()) > kEventPayloadMax)
-            data.set("text", s.substr(0, static_cast<std::size_t>(kEventPayloadMax)));
-        return data;
-    }
-    if (data.is_object() && data.contains("summary") && data.at("summary").is_string()) {
-        std::string s = data.at("summary").as_string();
-        if (static_cast<int>(s.size()) > kEventPayloadMax)
-            data.set("summary", s.substr(0, static_cast<std::size_t>(kEventPayloadMax)));
+    if (data.is_object() &&
+        ((data.contains("text") && data.at("text").is_string()) ||
+         (data.contains("summary") && data.at("summary").is_string()))) {
+        for (const auto& kv : data.items())
+            if (kv.second.is_string() && static_cast<int>(kv.second.as_string().size()) > kEventPayloadMax)
+                data.set(kv.first, kv.second.as_string().substr(0, static_cast<std::size_t>(kEventPayloadMax)));
         return data;
     }
     Json wrap = Json::object();
