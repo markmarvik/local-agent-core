@@ -1,6 +1,7 @@
 // 100% offline unit tests: no vLLM, no network. All upstream interaction
 // goes through a mocked HttpTransport.
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "agent.hpp"
@@ -944,6 +946,51 @@ static void test_model_catalog_tagged_ids() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// ---- run_cmd ---------------------------------------------------------------
+
+static bool leaf_still_running(long pid) {
+    std::ifstream in("/proc/" + std::to_string(pid) + "/stat");
+    std::string line;
+    if (!std::getline(in, line)) return false;
+    std::size_t pos = line.rfind(')');
+    return pos != std::string::npos && pos + 2 < line.size() && line[pos + 2] != 'Z';
+}
+
+static void test_run_cmd_timeout_kills_process_group() {
+    std::string dir = (std::filesystem::temp_directory_path() / "lac-runcmd-pg-test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::string pidfile = dir + "/leaf.pid";
+    std::vector<std::string> argv = {"/bin/sh", "-c", "sleep 30 & echo $! > " + pidfile + "; wait"};
+    CmdResult r = run_cmd(argv, "", 300);
+    CHECK(r.started);
+    CHECK(r.timed_out);
+    long leaf = 0;
+    for (int i = 0; i < 100 && leaf == 0; ++i) {
+        std::ifstream in(pidfile);
+        std::string s;
+        if (std::getline(in, s)) {
+            char* end = nullptr;
+            long v = std::strtol(s.c_str(), &end, 10);
+            if (end != s.c_str() && v > 0) leaf = v;
+        }
+        if (leaf == 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(leaf > 0);
+    if (leaf > 0) {
+        bool gone = false;
+        for (int i = 0; i < 250 && !gone; ++i) {
+            if (!leaf_still_running(leaf))
+                gone = true;
+            else
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(gone);
+    }
+    std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
@@ -988,6 +1035,7 @@ int main() {
     test_git_diff_since_rename();
     test_default_task_max_calls();
     test_git_diff_since_rename_in_dir();
+    test_run_cmd_timeout_kills_process_group();
 
     std::cout << (g_failures == 0 ? "PASS" : "FAIL") << "  "
               << g_checks << " checks, " << g_failures << " failures\n";
