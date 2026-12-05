@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <map>
 #include <sqlite3.h>
@@ -4535,6 +4536,60 @@ static void test_llm_max_tokens_in_chat_body() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_web_conn_cap() {
+    auto agent = std::make_shared<Agent>(std::make_shared<LlmClient>(LlmClient::Options{}, std::make_shared<MockTransport>()));
+    WebOptions opts;
+    opts.bind = "127.0.0.1";
+    opts.port = ephemeral_loopback_port();
+    if (opts.port <= 0) {
+        CHECK(opts.port > 0);
+        return;
+    }
+    WebServer server(opts, agent);
+    CHECK(server.start());
+    if (!server.running()) return;
+    constexpr int kTotal = 80;
+    std::vector<pollfd> fds;
+    for (int i = 0; i < kTotal; ++i) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(opts.port));
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            continue;
+        }
+        fds.push_back({fd, POLLIN, 0});
+    }
+    CHECK_EQ(static_cast<int>(fds.size()), kTotal);
+    int eof = 0;
+    for (int round = 0; round < 30 && eof < kTotal - 64; ++round) {
+        int n = ::poll(fds.data(), fds.size(), 100);
+        if (n <= 0) continue;
+        for (auto& p : fds) {
+            if (p.fd < 0) continue;
+            if (!(p.revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            char b;
+            ssize_t r = ::recv(p.fd, &b, 1, 0);
+            if (r == 0) {
+                ++eof;
+                ::close(p.fd);
+                p.fd = -1;
+            } else if (r < 0) {
+                ::close(p.fd);
+                p.fd = -1;
+            }
+        }
+    }
+    CHECK(eof >= kTotal - 64);
+    for (auto& p : fds)
+        if (p.fd >= 0) ::close(p.fd);
+    server.stop();
+    CHECK(!server.running());
+}
+
 int main() {
 
     test_model_check();
@@ -4551,6 +4606,7 @@ int main() {
     test_worker_happy_and_approval();
     test_llm_usage();
     test_web_dashboard_auth_since_and_v6();
+    test_web_conn_cap();
     test_compaction_events();
     test_serve_survives_workers();
     test_pi_run_honours_cancel();

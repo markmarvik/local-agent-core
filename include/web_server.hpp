@@ -69,6 +69,7 @@ private:
     std::thread accept_thread_;
     std::thread api_accept_thread_;
     std::atomic<bool> running_{false};
+    std::atomic<int> conns_{0};
 };
 
 }
