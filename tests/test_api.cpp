@@ -3405,6 +3405,19 @@ static void test_supervisor_parse() {
     setenv("LAC_SUPERVISOR_MAX_RETRIES", "5", 1);
     CHECK_EQ(supervisor_max_retries(), 5);
     unsetenv("LAC_SUPERVISOR_MAX_RETRIES");
+    unsetenv("LAC_SUPERVISOR_CONTEXT");
+    CHECK_EQ(supervisor_context_tokens(), 30000);
+    setenv("LAC_SUPERVISOR_CONTEXT", "4096", 1);
+    CHECK_EQ(supervisor_context_tokens(), 4096);
+    setenv("LAC_SUPERVISOR_CONTEXT", "1048576", 1);
+    CHECK_EQ(supervisor_context_tokens(), 1048576);
+    setenv("LAC_SUPERVISOR_CONTEXT", "1048577", 1);
+    CHECK_EQ(supervisor_context_tokens(), 30000);
+    setenv("LAC_SUPERVISOR_CONTEXT", "9223372036854775807", 1);
+    CHECK_EQ(supervisor_context_tokens(), 30000);
+    setenv("LAC_SUPERVISOR_CONTEXT", "4095", 1);
+    CHECK_EQ(supervisor_context_tokens(), 30000);
+    unsetenv("LAC_SUPERVISOR_CONTEXT");
 }
 
 static void test_supervisor_continue_and_usage() {

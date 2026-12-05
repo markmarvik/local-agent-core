@@ -680,7 +680,7 @@ long long supervisor_context_tokens() {
     if (const char* env = std::getenv("LAC_SUPERVISOR_CONTEXT")) {
         try {
             long long n = std::stoll(env);
-            if (n >= 4096) return n;
+            if (n >= 4096 && n <= 1048576) return n;
         } catch (...) {
         }
     }
