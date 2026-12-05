@@ -19,6 +19,8 @@ namespace la {
 
 namespace {
 
+constexpr int kMaxConns = 64;
+
 const char kEmbeddedPage[] = R"WEBPAGE(
 <!doctype html>
 <html lang="en">
@@ -462,12 +464,18 @@ void WebServer::accept_loop(int fd, bool listener_is_loopback) {
                 if (running_) continue;
                 break;
             }
+            if (conns_.fetch_add(1) >= kMaxConns) {
+                conns_.fetch_sub(1);
+                ::close(cfd);
+                continue;
+            }
             std::thread([this, cfd, listener_is_loopback] {
                 try {
                     handle_conn(cfd, listener_is_loopback);
                 } catch (...) {
                     ::close(cfd);
                 }
+                --conns_;
             }).detach();
         } catch (...) {
             if (cfd >= 0) ::close(cfd);
