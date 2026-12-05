@@ -4535,6 +4535,49 @@ static void test_llm_max_tokens_in_chat_body() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_upstream_body_over_cap_rejected() {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        CHECK(false);
+        return;
+    }
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(fd, 1) != 0) {
+        ::close(fd);
+        CHECK(false);
+        return;
+    }
+    socklen_t sl = sizeof(addr);
+    CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &sl) == 0);
+    int port = ntohs(addr.sin_port);
+
+    std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(kMaxHttpBody + 4096) +
+                       "\r\nConnection: close\r\n\r\n";
+    resp.append(kMaxHttpBody + 4096, 'a');
+    std::thread srv([fd, resp] {
+        int c = ::accept(fd, nullptr, nullptr);
+        ::close(fd);
+        if (c < 0) return;
+        for (std::size_t off = 0; off < resp.size();) {
+            ssize_t n = ::send(c, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+        }
+        ::close(c);
+    });
+
+    SocketTransport tp(3000);
+    auto r = tp.request("127.0.0.1", port, "GET", "/", {}, "{}");
+    srv.join();
+    CHECK(!r);
+    if (r) CHECK(r->body.size() <= kMaxHttpBody);
+}
+
 int main() {
 
     test_model_check();
@@ -4603,6 +4646,7 @@ int main() {
     test_pi_gets_task_model_and_thinking();
     test_budget_and_pi_progress();
     test_llm_max_tokens_in_chat_body();
+    test_upstream_body_over_cap_rejected();
     {
         std::error_code ec;
         std::string prefix = "lac-test-" + std::to_string(::getpid()) + "-";

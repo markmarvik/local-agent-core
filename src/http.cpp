@@ -294,10 +294,12 @@ bool stream_body(int fd, std::string buf, const std::string& head,
         buf.append(tmp, n);
         return true;
     };
-    auto emit = [&](const char* p, std::size_t n) {
-        if (n == 0) return;
+    auto emit = [&](const char* p, std::size_t n) -> bool {
+        if (n == 0) return true;
+        if (out.size() + n > kMaxHttpBody) return false;
         out.append(p, n);
         if (on_chunk) on_chunk(p, n);
+        return true;
     };
 
     if (lower_head.find("transfer-encoding: chunked") != std::string::npos) {
@@ -314,6 +316,7 @@ bool stream_body(int fd, std::string buf, const std::string& head,
             } catch (...) {
                 return false;
             }
+            if (size > kMaxHttpBody) return false;
             if (size == 0) {
                 while (buf.size() < 2) {
                     if (!fill()) return false;
@@ -323,7 +326,7 @@ bool stream_body(int fd, std::string buf, const std::string& head,
             while (buf.size() < static_cast<std::size_t>(size) + 2) {
                 if (!fill()) return false;
             }
-            emit(buf.data(), static_cast<std::size_t>(size));
+            if (!emit(buf.data(), static_cast<std::size_t>(size))) return false;
             buf.erase(0, static_cast<std::size_t>(size) + 2);
         }
     }
@@ -345,30 +348,32 @@ bool stream_body(int fd, std::string buf, const std::string& head,
         } catch (...) {
             return false;
         }
+        if (want > kMaxHttpBody) return false;
         std::size_t got = 0;
-        auto take = [&]() {
+        auto take = [&]() -> bool {
             std::size_t n = std::min(buf.size(), want - got);
             if (n) {
-                emit(buf.data(), n);
+                if (!emit(buf.data(), n)) return false;
                 buf.erase(0, n);
                 got += n;
             }
+            return true;
         };
-        take();
+        if (!take()) return false;
         while (got < want) {
             if (!fill()) return false;
-            take();
+            if (!take()) return false;
         }
         return true;
     }
 
-    if (!buf.empty()) emit(buf.data(), buf.size());
+    if (!buf.empty() && !emit(buf.data(), buf.size())) return false;
     buf.clear();
     for (;;) {
         char tmp[8192];
         std::size_t n = 0;
         if (!recv_some(fd, tmp, sizeof(tmp), &n)) break;
-        emit(tmp, n);
+        if (!emit(tmp, n)) return false;
     }
     return true;
 }
