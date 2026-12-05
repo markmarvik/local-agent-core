@@ -4,26 +4,26 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 CXX="${CXX:-g++}"
-CXXFLAGS="-std=c++20 -O2 -Wall -Wextra -Werror -pthread"
 BUILD="build"
-CORE_SRC="src/json.cpp src/http.cpp src/llm_client.cpp src/agent.cpp src/web_server.cpp"
-CORE_SRC="$CORE_SRC src/model_check.cpp src/api_auth.cpp src/task_store.cpp src/cli.cpp src/task_runner.cpp src/api_v1.cpp src/pi_invoker.cpp src/harness.cpp src/cron.cpp src/run_cmd.cpp src/git_work.cpp src/schedule_store.cpp src/model_select.cpp src/session_store.cpp"
+NPROC="$(nproc 2>/dev/null || echo 4)"
 
 mkdir -p "$BUILD"
 export LAC_LLM_SLOT_DIR="$(pwd)/$BUILD/llm-slots"
 unset LAC_LLM_API_KEY LAC_LLM_API_KEY_FILE
 
-echo "==> [1/7] compile local-agent-core"
-# shellcheck disable=SC2086
-$CXX $CXXFLAGS -Iinclude -o "$BUILD/local-agent-core" $CORE_SRC src/main.cpp -lsqlite3
+echo "==> [1/7] compile + link (make -j$NPROC, incremental, header-aware)"
+make -j"$NPROC" -C . -f scripts/verify.mk BUILD="$BUILD" CXX="$CXX" all || { echo "build failed"; exit 1; }
 
-echo "==> [2/7] compile + run offline unit tests (mocked HttpTransport, no vLLM)"
-# shellcheck disable=SC2086
-$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_core" tests/test_core.cpp $CORE_SRC -lsqlite3
-"$BUILD/test_core"
-# shellcheck disable=SC2086
-$CXX $CXXFLAGS -Iinclude -o "$BUILD/test_api" tests/test_api.cpp $CORE_SRC -lsqlite3
-"$BUILD/test_api"
+echo "==> [2/7] run offline unit tests in parallel (mocked HttpTransport, no vLLM)"
+"$BUILD/test_core" > "$BUILD/test_core.out" 2>&1 &
+test1=$!
+"$BUILD/test_api" > "$BUILD/test_api.out" 2>&1 &
+test2=$!
+tests_failed=0
+wait "$test1" || tests_failed=1
+wait "$test2" || tests_failed=1
+cat "$BUILD/test_core.out" "$BUILD/test_api.out"
+if [ "$tests_failed" != 0 ]; then exit 1; fi
 
 echo "==> [3/7] index.html is in sync with the embedded dashboard"
 tmp="$(mktemp)"
