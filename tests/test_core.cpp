@@ -1001,6 +1001,31 @@ static void test_model_catalog_tagged_ids() {
     std::filesystem::remove_all(dir, ec);
 }
 
+static void test_model_catalog_pi_file_size_limit() {
+    unsetenv("LAC_COMPANION_URL");
+    unsetenv("ARTIXRICE_PI_MODELS");
+    std::string dir = (std::filesystem::temp_directory_path() / "lac-models-size-test").string();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    std::string path = dir + "/models.json";
+    write_file(path, "{\"models\":[\"size-test:1\"],\"pad\":\"" + std::string(11 * 1024 * 1024, 'a') + "\"}\n");
+    setenv("LAC_PI_MODELS", path.c_str(), 1);
+    LlmClient::Options o;
+    ModelCatalog cat = load_model_catalog(nullptr, o);
+    CHECK(cat.models.empty());
+    CHECK(cat.source.empty());
+    std::string small = dir + "/small.json";
+    write_file(small, "{\"models\":[\"small:1\"]}\n");
+    setenv("LAC_PI_MODELS", small.c_str(), 1);
+    cat = load_model_catalog(nullptr, o);
+    CHECK_EQ(cat.source, std::string("pi_models"));
+    CHECK_EQ(cat.models.size(), std::size_t(1));
+    CHECK_EQ(cat.models[0].id, std::string("small:1"));
+    unsetenv("LAC_PI_MODELS");
+    std::filesystem::remove_all(dir, ec);
+}
+
 int main() {
     test_json_roundtrip();
     test_json_parse_errors();
@@ -1043,6 +1068,7 @@ int main() {
     test_cron_dst();
     test_model_catalog_deep_json_rejected();
     test_model_catalog_tagged_ids();
+    test_model_catalog_pi_file_size_limit();
     test_git_diff_since_rename();
     test_default_task_max_calls();
     test_git_diff_since_rename_in_dir();
