@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace la {
@@ -130,7 +131,10 @@ struct Parser {
             if (i >= s.size() || s[i] < '0' || s[i] > '9') fail("invalid number");
             while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i;
         }
-        return Json(std::stod(s.substr(start, i - start)));
+        std::string tok = s.substr(start, i - start);
+        double v = std::strtod(tok.c_str(), nullptr);
+        if (!std::isfinite(v)) fail("number out of range");
+        return Json(v);
     }
 
     Json parse_array() {

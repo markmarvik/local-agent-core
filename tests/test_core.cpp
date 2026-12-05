@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -187,6 +188,20 @@ static void test_json_dump_large_number() {
     CHECK_EQ(Json(8999999999999999.0).dump(), std::string("8999999999999999"));
     CHECK_EQ(Json::parse("1e300").dump(), std::string("1.0000000000000001e+300"));
     CHECK_EQ(Json::parse("-1e300").dump(), std::string("-1.0000000000000001e+300"));
+}
+
+static void test_json_number_range() {
+    bool overflow_runtime = false;
+    try {
+        Json::parse("1e999");
+    } catch (const std::runtime_error&) {
+        overflow_runtime = true;
+    } catch (...) {
+    }
+    CHECK(overflow_runtime);
+    CHECK_THROWS(Json::parse("-1e999"));
+    CHECK_EQ(Json::parse("1e-999").as_number(), 0.0);
+    CHECK_EQ(Json::parse("1.7976931348623157e308").as_number(), 1.7976931348623157e308);
 }
 
 // ---- URL / HTTP parsing -----------------------------------------------------
@@ -906,6 +921,7 @@ int main() {
     test_json_deep_nesting_throws();
     test_json_unicode_escapes();
     test_json_dump_large_number();
+    test_json_number_range();
     test_url_decode();
     test_parse_http_url();
     test_parse_request_basic();
