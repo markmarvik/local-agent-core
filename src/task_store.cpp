@@ -832,7 +832,7 @@ Json TaskStore::compact_status(const WorkItem& item) const {
 }
 
 void TaskStore::write_transcript(const std::string& id, const Json& transcript) {
-    if (!valid_id(id)) return;
+    if (!valid_id(id) || !std::filesystem::is_directory(task_dir(id))) return;
     std::lock_guard<std::recursive_mutex> lock(mu_);
     write_json_file(task_dir(id) + "/transcript.json", transcript);
 }

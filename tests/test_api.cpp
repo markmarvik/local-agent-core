@@ -418,6 +418,27 @@ static void test_task_store() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_write_transcript_missing_task_dir() {
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    bool threw = false;
+    try {
+        store.write_transcript("t_unknown_task9", Json::object());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(!threw);
+    std::error_code ec;
+    CHECK(!std::filesystem::exists(dir + "/tasks/t_unknown_task9/transcript.json", ec));
+
+    auto item = store.create("t", "p", "", false);
+    Json ts = Json::object();
+    ts.set("mode", "direct");
+    store.write_transcript(item.id, ts);
+    CHECK(std::filesystem::exists(dir + "/tasks/" + item.id + "/transcript.json", ec));
+    std::filesystem::remove_all(dir);
+}
+
 static void test_idempotency() {
     std::string dir = tmpdir();
     TaskStore store(dir);
@@ -4596,6 +4617,7 @@ int main() {
     test_model_unreachable();
     test_cli_parse();
     test_task_store();
+    test_write_transcript_missing_task_dir();
     test_event_seq_multiprocess();
     test_idempotency();
     test_approval();
