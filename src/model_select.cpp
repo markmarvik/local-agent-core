@@ -24,7 +24,7 @@ bool valid_model_id_shape(const std::string& id) {
     if (id.empty() || id.size() > 80) return false;
     if (id == "." || id == "..") return false;
     for (unsigned char c : id) {
-        if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/')) return false;
+        if (!(std::isalnum(c) || c == '.' || c == '_' || c == '-' || c == '/' || c == ':')) return false;
     }
     if (id.find("..") != std::string::npos) return false;
     return true;
