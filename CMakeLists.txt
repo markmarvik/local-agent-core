@@ -27,7 +27,7 @@ add_library(lac_core
 target_include_directories(lac_core PUBLIC include)
 find_package(Threads REQUIRED)
 find_package(SQLite3 REQUIRED)
-target_link_libraries(lac_core PUBLIC Threads::Threads SQLite::SQLite3)
+target_link_libraries(lac_core PUBLIC Threads::Threads SQLite3::SQLite3)
 
 add_executable(local-agent-core src/main.cpp)
 target_link_libraries(local-agent-core PRIVATE lac_core)
