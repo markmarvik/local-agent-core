@@ -2105,14 +2105,14 @@ static void test_session_search_no_match() {
     SessionStore store(dir);
     store.upsert("s1", "first title", "alpha beta gamma");
     store.upsert("s2", "second title", "delta epsilon zeta");
+    store.upsert("s3", "third title", "beta AND gamma words");
     CHECK(search_sessions(store, "quixotic").empty());
-    bool threw = false;
-    try {
-        search_sessions(store, "a\"");
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    CHECK(threw);
+    CHECK(search_sessions(store, "a\"").empty());
+    CHECK(search_sessions(store, "a\"b").empty());
+    CHECK(search_sessions(store, "a\" OR title:zeta").empty());
+    auto hits = search_sessions(store, "beta AND gamma");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) CHECK_EQ(hits[0].id, std::string("s3"));
     std::filesystem::remove_all(dir);
 }
 
