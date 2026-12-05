@@ -283,7 +283,13 @@ std::vector<SessionHit> SessionStore::search(const std::string& query, int limit
             "WHERE sessions_fts MATCH ? ORDER BY f.rank LIMIT ?",
             -1, &st, nullptr) != SQLITE_OK)
         throw std::runtime_error("session db: prepare search");
-    sqlite3_bind_text(st, 1, query.c_str(), -1, SQLITE_TRANSIENT);
+    std::string fts = "\"";
+    for (char c : query) {
+        fts += c;
+        if (c == '"') fts += '"';
+    }
+    fts += '"';
+    sqlite3_bind_text(st, 1, fts.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st, 2, limit);
     int rc = SQLITE_DONE;
     while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
