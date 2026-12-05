@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -190,6 +191,12 @@ static void test_json_dump_large_number() {
     CHECK_EQ(Json(8999999999999999.0).dump(), std::string("8999999999999999"));
     CHECK_EQ(Json::parse("1e300").dump(), std::string("1.0000000000000001e+300"));
     CHECK_EQ(Json::parse("-1e300").dump(), std::string("-1.0000000000000001e+300"));
+}
+
+static void test_json_dump_non_finite() {
+    CHECK_EQ(Json(std::numeric_limits<double>::infinity()).dump(), std::string("null"));
+    CHECK_EQ(Json(-std::numeric_limits<double>::infinity()).dump(), std::string("null"));
+    CHECK_EQ(Json(std::numeric_limits<double>::quiet_NaN()).dump(), std::string("null"));
 }
 
 static void test_json_number_range() {
@@ -1033,6 +1040,7 @@ int main() {
     test_json_unicode_escapes();
     test_json_unpaired_surrogates();
     test_json_dump_large_number();
+    test_json_dump_non_finite();
     test_json_number_range();
     test_url_decode();
     test_parse_http_url();
