@@ -6,11 +6,11 @@ LAC_HOME="${LAC_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/local-agent-core}"
 LAC_LIB="${LAC_LIB:-$HOME/.local/lib/local-agent-core}"
 BIN="${LAC_BIN:-$LAC_LIB/local-agent-core}"
 PORT="${LAC_API_PORT:-18090}"
-MODEL="${LAC_MODEL:-hyperqwen}"
-LLM_URL="${LAC_LLM_URL:-http://127.0.0.1:18020/v1}"
+MODEL="${LAC_MODEL:-qwen4-35b-a3b-balanced}"
+LLM_URL="${LAC_LLM_URL:-http://127.0.0.1:8080/v1}"
 TOKEN_FILE="${LAC_TOKEN_FILE:-$LAC_HOME/api-token}"
 PI_MODELS="${LAC_PI_MODELS:-$HOME/.pi/agent/models.json}"
-PI_PROVIDER="${LAC_PI_PROVIDER:-hyperqwen}"
+PI_PROVIDER="${LAC_PI_PROVIDER:-strata}"
 PIDFILE="$LAC_HOME/lac-daemon.pid"
 LOCKFILE="$LAC_HOME/lac-daemon.lock"
 LOGDIR="$LAC_HOME/logs"
@@ -74,7 +74,7 @@ health() {
 refresh_key() {
   [ "$KEY_FROM_PI" = 1 ] || return 0
   if [ ! -r "$PI_MODELS" ]; then
-    log "no $PI_MODELS; HyperQwen calls go without a key"
+    log "no $PI_MODELS; LLM calls go without a key"
     return 0
   fi
   if ! python3 - "$PI_MODELS" "$PI_PROVIDER" "$KEY_FILE" <<'PY'
@@ -96,7 +96,7 @@ with os.fdopen(fd, "w", encoding="utf-8") as f:
 os.replace(tmp, dest)
 PY
   then
-    log "no usable $PI_PROVIDER apiKey in $PI_MODELS; HyperQwen calls go without a key"
+    log "no usable $PI_PROVIDER apiKey in $PI_MODELS; LLM calls go without a key"
   fi
 }
 

@@ -1,7 +1,7 @@
 # Webui (local-agent-core)
 
 Head of Staff agent with a built-in LAN web UI. C++20, POSIX sockets only, zero
-external dependencies. Talks to a local vLLM server (`http://127.0.0.1:18020/v1`);
+external dependencies. Talks to a local OpenAI-compatible server (default: Strata at `http://127.0.0.1:8080/v1`);
 `LlmClient::chat` throws `LlmError` on a missing `choices[0].message` envelope or
 an `"error"` member — it never returns the raw body.
 
@@ -35,7 +35,7 @@ lac-daemon start|stop|restart|status
 
 - `install [ref]` builds `ref` (default: this checkout) in a throwaway worktree and installs the binary to `~/.local/lib/local-agent-core/local-agent-core` and the wrapper to `~/.local/bin/lac-daemon`. Run `lac-daemon restart` afterwards.
 - The API listens on `127.0.0.1:18090`. State, `api-token` (0600), the pidfile and `logs/lac-daemon.log` live in `~/.local/share/local-agent-core`.
-- The HyperQwen key is read from the `hyperqwen` provider in `~/.pi/agent/models.json` into a 0600 `llm-api-key` file on each start. Set `LAC_LLM_API_KEY_FILE` to use another file.
+- The LLM key is read from the `strata` provider in `~/.pi/agent/models.json` into a 0600 `llm-api-key` file on each start. Set `LAC_LLM_API_KEY_FILE` to use another file. Defaults: `--llm-url http://127.0.0.1:8080/v1`, `--model qwen4-35b-a3b-balanced` (override with `LAC_LLM_URL` / `LAC_MODEL`).
 - `start` is idempotent, clears a stale pidfile and refuses to start if the port is taken. `login` is a quiet `start` for session startup scripts, e.g. `command -v lac-daemon >/dev/null && (lac-daemon login >/dev/null 2>&1 &)` in `~/.xinitrc`.
 
 ## Test
