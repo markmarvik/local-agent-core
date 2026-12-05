@@ -206,6 +206,16 @@ static void test_json_number_range() {
     CHECK_EQ(Json::parse("1.7976931348623157e308").as_number(), 1.7976931348623157e308);
 }
 
+static void test_json_unpaired_surrogates() {
+    CHECK_THROWS(Json::parse("\"\\ud800\""));
+    CHECK_THROWS(Json::parse("\"\\ud800x\""));
+    CHECK_THROWS(Json::parse("\"\\ud800\\u0041\""));
+    CHECK_THROWS(Json::parse("\"\\udc00\""));
+    CHECK_THROWS(Json::parse("\"\\udbff\\ud800\""));
+    Json ok = Json::parse("\"\\ud83d\\ude00\"");
+    CHECK_EQ(ok.as_string(), std::string("\xF0\x9F\x98\x80"));
+}
+
 // ---- URL / HTTP parsing -----------------------------------------------------
 
 static void test_url_decode() {
@@ -947,6 +957,7 @@ int main() {
     test_json_parse_errors();
     test_json_deep_nesting_throws();
     test_json_unicode_escapes();
+    test_json_unpaired_surrogates();
     test_json_dump_large_number();
     test_json_number_range();
     test_url_decode();
