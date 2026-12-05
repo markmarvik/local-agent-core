@@ -6,7 +6,6 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
-#include <sstream>
 
 namespace la {
 
@@ -15,9 +14,16 @@ namespace {
 std::string slurp(const std::string& path) {
     std::ifstream in(path);
     if (!in) return {};
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
+    std::string out;
+    char buf[8192];
+    for (;;) {
+        in.read(buf, sizeof(buf));
+        std::size_t n = static_cast<std::size_t>(in.gcount());
+        out.append(buf, n);
+        if (out.size() > kMaxHttpBody) return {};
+        if (n < sizeof(buf)) break;
+    }
+    return out;
 }
 
 bool valid_model_id_shape(const std::string& id) {
