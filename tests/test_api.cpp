@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <map>
 #include <sqlite3.h>
@@ -414,6 +415,27 @@ static void test_task_store() {
     CHECK(intact.has_value());
     CHECK_EQ(intact->state, std::string("queued"));
 
+    std::filesystem::remove_all(dir);
+}
+
+static void test_write_transcript_missing_task_dir() {
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    bool threw = false;
+    try {
+        store.write_transcript("t_unknown_task9", Json::object());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(!threw);
+    std::error_code ec;
+    CHECK(!std::filesystem::exists(dir + "/tasks/t_unknown_task9/transcript.json", ec));
+
+    auto item = store.create("t", "p", "", false);
+    Json ts = Json::object();
+    ts.set("mode", "direct");
+    store.write_transcript(item.id, ts);
+    CHECK(std::filesystem::exists(dir + "/tasks/" + item.id + "/transcript.json", ec));
     std::filesystem::remove_all(dir);
 }
 
@@ -2102,14 +2124,14 @@ static void test_session_search_no_match() {
     SessionStore store(dir);
     store.upsert("s1", "first title", "alpha beta gamma");
     store.upsert("s2", "second title", "delta epsilon zeta");
+    store.upsert("s3", "third title", "beta AND gamma words");
     CHECK(search_sessions(store, "quixotic").empty());
-    bool threw = false;
-    try {
-        search_sessions(store, "a\"");
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    CHECK(threw);
+    CHECK(search_sessions(store, "a\"").empty());
+    CHECK(search_sessions(store, "a\"b").empty());
+    CHECK(search_sessions(store, "a\" OR title:zeta").empty());
+    auto hits = search_sessions(store, "beta AND gamma");
+    CHECK_EQ(hits.size(), std::size_t(1));
+    if (hits.size() == 1) CHECK_EQ(hits[0].id, std::string("s3"));
     std::filesystem::remove_all(dir);
 }
 
@@ -2516,6 +2538,29 @@ static void test_failed_pi_step_fails_task() {
     auto done = store.load(item.id);
     CHECK_EQ(done->state, std::string("failed"));
     CHECK_EQ(done->error, std::string("pi timed out"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
+static void test_pi_runner_throw_fails_task() {
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("pi-throw", "p", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    set_pi_runner_for_test([&](const PiRunOptions&) -> PiRunResult {
+        throw std::runtime_error("pi runner crashed");
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, kPlanAB});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, o, mt), 1);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("failed"));
+    CHECK_EQ(done->error, std::string("pi runner crashed"));
     clear_pi_runner_for_test();
     std::filesystem::remove_all(dir);
 }
@@ -4061,6 +4106,30 @@ static void test_schedules_crud_and_fire() {
     CHECK_EQ(r.status, 404);
 }
 
+static void test_schedule_json_id_cannot_escape_root() {
+    PitabEnv e;
+    auto r = e.call("POST", "/api/v1/schedules", "{\"prompt\":\"go\",\"cron\":\"0 10 * * *\"}");
+    CHECK_EQ(r.status, 201);
+    std::string sid = Json::parse(r.body).at("id").as_string();
+    CHECK(ScheduleStore::valid_id(sid));
+    {
+        std::ofstream out(e.dir + "/schedules/" + sid + ".json", std::ios::binary | std::ios::trunc);
+        out << "{\"id\":\"../evil\",\"title\":\"Morning\",\"prompt\":\"go\",\"cron\":\"0 10 * * *\"}";
+    }
+    r = e.call("POST", "/api/v1/schedules/" + sid + "/update", "{\"title\":\"New\"}");
+    CHECK_EQ(r.status, 200);
+    CHECK_EQ(Json::parse(r.body).at("id").as_string(), sid);
+    CHECK(!std::filesystem::exists(e.dir + "/evil.json"));
+    CHECK(std::filesystem::exists(e.dir + "/schedules/" + sid + ".json"));
+    auto got = e.schedules->load(sid);
+    CHECK(got.has_value());
+    CHECK_EQ(got->id, sid);
+    CHECK_EQ(got->title, std::string("New"));
+    auto list = e.schedules->list();
+    CHECK_EQ(list.size(), 1u);
+    CHECK_EQ(list[0].id, sid);
+}
+
 static void test_schedule_breakdown_and_plan() {
     TzGuardApi tz;
     ClockGuard clock;
@@ -4234,6 +4303,15 @@ static void test_task_attachments() {
 
     r = e.call("POST", "/api/v1/tasks",
                "{\"prompt\":\"bad\",\"files\":[{\"name\":\"ok.txt\",\"data_b64\":\"@@@\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    r = e.call("POST", "/api/v1/tasks",
+               "{\"prompt\":\"bad\",\"files\":[{\"name\":\"pad.bin\",\"data_b64\":\"AAAA====\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    std::string badpad = std::string("A===");
+    r = e.call("POST", "/api/v1/tasks",
+               std::string("{\"prompt\":\"bad\",\"files\":[{\"name\":\"pad.bin\",\"data_b64\":\"") + badpad + "\"}]}");
     CHECK_EQ(r.status, 422);
 
     std::string too_big(1024 * 1024 + 4, 'A');
@@ -4584,12 +4662,67 @@ static void test_llm_max_tokens_in_chat_body() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_web_conn_cap() {
+    auto agent = std::make_shared<Agent>(std::make_shared<LlmClient>(LlmClient::Options{}, std::make_shared<MockTransport>()));
+    WebOptions opts;
+    opts.bind = "127.0.0.1";
+    opts.port = ephemeral_loopback_port();
+    if (opts.port <= 0) {
+        CHECK(opts.port > 0);
+        return;
+    }
+    WebServer server(opts, agent);
+    CHECK(server.start());
+    if (!server.running()) return;
+    constexpr int kTotal = 80;
+    std::vector<pollfd> fds;
+    for (int i = 0; i < kTotal; ++i) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(opts.port));
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            continue;
+        }
+        fds.push_back({fd, POLLIN, 0});
+    }
+    CHECK_EQ(static_cast<int>(fds.size()), kTotal);
+    int eof = 0;
+    for (int round = 0; round < 30 && eof < kTotal - 64; ++round) {
+        int n = ::poll(fds.data(), fds.size(), 100);
+        if (n <= 0) continue;
+        for (auto& p : fds) {
+            if (p.fd < 0) continue;
+            if (!(p.revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            char b;
+            ssize_t r = ::recv(p.fd, &b, 1, 0);
+            if (r == 0) {
+                ++eof;
+                ::close(p.fd);
+                p.fd = -1;
+            } else if (r < 0) {
+                ::close(p.fd);
+                p.fd = -1;
+            }
+        }
+    }
+    CHECK(eof >= kTotal - 64);
+    for (auto& p : fds)
+        if (p.fd >= 0) ::close(p.fd);
+    server.stop();
+    CHECK(!server.running());
+}
+
 int main() {
 
     test_model_check();
     test_model_unreachable();
     test_cli_parse();
     test_task_store();
+    test_write_transcript_missing_task_dir();
     test_event_seq_multiprocess();
     test_idempotency();
     test_approval();
@@ -4600,6 +4733,7 @@ int main() {
     test_worker_happy_and_approval();
     test_llm_usage();
     test_web_dashboard_auth_since_and_v6();
+    test_web_conn_cap();
     test_compaction_events();
     test_serve_survives_workers();
     test_pi_run_honours_cancel();
@@ -4622,6 +4756,7 @@ int main() {
     test_step_ids_are_path_safe();
     test_sigterm_during_pi_resumes_step();
     test_failed_pi_step_fails_task();
+    test_pi_runner_throw_fails_task();
     test_cancel_during_planning();
     test_worker_lock_and_slot_cancel();
     test_direct_answer_skips_pi();
@@ -4642,6 +4777,7 @@ int main() {
     test_task_rerun();
     test_task_diff();
     test_schedules_crud_and_fire();
+    test_schedule_json_id_cannot_escape_root();
     test_schedule_breakdown_and_plan();
     test_schedule_get_single();
     test_task_attachments();

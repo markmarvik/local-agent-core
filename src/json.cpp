@@ -96,11 +96,14 @@ struct Parser {
                     case 't': out += '\t'; break;
                     case 'u': {
                         unsigned cp = hex4();
-                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (i + 1 >= s.size() || s[i] != '\\' || s[i + 1] != 'u') fail("unpaired surrogate");
                             i += 2;
                             unsigned lo = hex4();
                             if (lo < 0xDC00 || lo > 0xDFFF) fail("bad low surrogate");
                             cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            fail("unpaired surrogate");
                         }
                         append_utf8(out, cp);
                         break;

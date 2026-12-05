@@ -199,7 +199,7 @@ echo "==> [7/7] lac-daemon: idempotent start, stale pidfile, status, stop"
 D="$(pwd)/$BUILD/daemon"
 rm -rf "$D"
 mkdir -p "$D/models"
-printf '%s\n' '{"providers":{"hyperqwen":{"apiKey":"daemon-test-key-0123456789"}}}' > "$D/models/models.json"
+printf '%s\n' '{"providers":{"strata":{"apiKey":"daemon-test-key-0123456789"}}}' > "$D/models/models.json"
 DPORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 lacd() {
   env -u LAC_TOKEN_FILE -u LAC_LLM_API_KEY_FILE LAC_HOME="$D/home" LAC_LIB="$D/lib" \
