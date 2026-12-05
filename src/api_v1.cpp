@@ -820,7 +820,10 @@ void stream_sse(int fd, const HttpRequest& req, ApiContext& ctx, std::atomic<boo
         auto page = ctx.store->all_events(since, limit);
         for (const auto& ev : page.events) {
             std::string data = ctx.store->event_json(ev).dump();
-            std::string chunk = "id: " + std::to_string(ev.seq) + "\n" + "event: " + ev.type + "\n" +
+            std::string etype = ev.type;
+            for (char& c : etype)
+                if (static_cast<unsigned char>(c) < 0x20 || static_cast<unsigned char>(c) == 0x7f) c = ' ';
+            std::string chunk = "id: " + std::to_string(ev.seq) + "\n" + "event: " + etype + "\n" +
                                 "data: " + data + "\n\n";
             if (::write(fd, chunk.data(), chunk.size()) <= 0) return;
             since = ev.seq;

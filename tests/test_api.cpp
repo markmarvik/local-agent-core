@@ -709,6 +709,46 @@ static void test_review_fail_open() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_sse_event_type_sanitized() {
+    std::string dir = tmpdir();
+    {
+        std::ofstream out(dir + "/events.jsonl");
+        out << "{\"seq\":1,\"ts_ms\":1,\"type\":\"task.done\\nid: 999\\nevent: forged\",\"task_id\":\"t1\",\"data\":{}}\n";
+    }
+    auto store = std::make_shared<TaskStore>(dir);
+    ApiContext ctx;
+    ctx.store = store;
+    ctx.token = "0123456789abcdef";
+    int sp[2];
+    CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
+    HttpRequest req;
+    req.method = "GET";
+    req.path = "/api/v1/events";
+    req.headers.push_back({"authorization", "Bearer 0123456789abcdef"});
+    std::atomic<bool> running{true};
+    std::thread t([&] { stream_sse(sp[1], req, ctx, running); });
+    std::string got;
+    char buf[4096];
+    for (int i = 0; i < 200; ++i) {
+        pollfd p{sp[0], POLLIN, 0};
+        if (::poll(&p, 1, 50) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t n = ::recv(sp[0], buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            got.append(buf, static_cast<std::size_t>(n));
+        }
+        if (got.find("\n\n") != std::string::npos) break;
+    }
+    running = false;
+    t.join();
+    ::close(sp[0]);
+    ::close(sp[1]);
+    CHECK(got.find("HTTP/1.1 200 OK") != std::string::npos);
+    CHECK(got.find("event: task.done id: 999 event: forged\n") != std::string::npos);
+    CHECK(got.find("\nid: 999\n") == std::string::npos);
+    CHECK(got.find("\nevent: forged\n") == std::string::npos);
+    std::filesystem::remove_all(dir);
+}
+
 static void test_worker_unreachable() {
     std::string dir = tmpdir();
     TaskStore store(dir);
@@ -4770,6 +4810,7 @@ int main() {
     test_idempotency();
     test_approval();
     test_auth_and_errors();
+    test_sse_event_type_sanitized();
     test_review_fail_open();
     test_worker_unreachable();
     test_harness_plan_pi_and_resume();
