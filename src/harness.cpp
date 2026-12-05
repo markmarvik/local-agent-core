@@ -754,6 +754,9 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
     } catch (const LlmError& e) {
         fail_item(store, item, e.what());
         return 1;
+    } catch (const std::exception& e) {
+        fail_item(store, item, e.what());
+        return 1;
     }
 
     auto llm = std::make_shared<LlmClient>(opts.llm, opts.transport);
@@ -1315,6 +1318,10 @@ int run_harness(TaskStore& store, const std::string& id, HarnessOptions opts) {
             return halt(&hst);
         }
         record_turn_usage(store, item, e.usage(), usage_sid.empty() ? "hos" : usage_sid);
+        fail_item(store, item, e.what());
+        write_state(store, id, hst);
+        return 1;
+    } catch (const std::exception& e) {
         fail_item(store, item, e.what());
         write_state(store, id, hst);
         return 1;

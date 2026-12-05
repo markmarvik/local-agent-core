@@ -2545,6 +2545,29 @@ static void test_failed_pi_step_fails_task() {
     std::filesystem::remove_all(dir);
 }
 
+static void test_pi_runner_throw_fails_task() {
+    unset_model_env();
+    std::string dir = tmpdir();
+    TaskStore store(dir);
+    auto item = store.create("pi-throw", "p", "", false, dir + "/work", "");
+    std::filesystem::create_directories(dir + "/work");
+    set_pi_runner_for_test([&](const PiRunOptions&) -> PiRunResult {
+        throw std::runtime_error("pi runner crashed");
+    });
+    auto mt = std::make_shared<MockTransport>();
+    mt->queue.push_back({200, R"JSON({"data":[{"id":"Qwen3.8-27B"}]})JSON"});
+    mt->queue.push_back({200, kPlanAB});
+    LlmClient::Options o;
+    o.base_url = "http://127.0.0.1:18020/v1";
+    CHECK_EQ(run_task_worker(store, item.id, o, mt), 1);
+    auto done = store.load(item.id);
+    CHECK(done.has_value());
+    CHECK_EQ(done->state, std::string("failed"));
+    CHECK_EQ(done->error, std::string("pi runner crashed"));
+    clear_pi_runner_for_test();
+    std::filesystem::remove_all(dir);
+}
+
 static void test_cancel_during_planning() {
     unset_model_env();
     std::string dir = tmpdir();
@@ -4675,6 +4698,7 @@ int main() {
     test_step_ids_are_path_safe();
     test_sigterm_during_pi_resumes_step();
     test_failed_pi_step_fails_task();
+    test_pi_runner_throw_fails_task();
     test_cancel_during_planning();
     test_worker_lock_and_slot_cancel();
     test_direct_answer_skips_pi();
