@@ -4256,6 +4256,15 @@ static void test_task_attachments() {
                "{\"prompt\":\"bad\",\"files\":[{\"name\":\"ok.txt\",\"data_b64\":\"@@@\"}]}");
     CHECK_EQ(r.status, 422);
 
+    r = e.call("POST", "/api/v1/tasks",
+               "{\"prompt\":\"bad\",\"files\":[{\"name\":\"pad.bin\",\"data_b64\":\"AAAA====\"}]}");
+    CHECK_EQ(r.status, 422);
+
+    std::string badpad = std::string("A===");
+    r = e.call("POST", "/api/v1/tasks",
+               std::string("{\"prompt\":\"bad\",\"files\":[{\"name\":\"pad.bin\",\"data_b64\":\"") + badpad + "\"}]}");
+    CHECK_EQ(r.status, 422);
+
     std::string too_big(1024 * 1024 + 4, 'A');
     // base64 of 1MB+1 will be larger; construct a slightly over-size decoded payload via raw length check
     // Use a valid b64 that decodes over 1MB: 1MB+3 bytes of 'A' -> we'll skip generating huge string if too heavy

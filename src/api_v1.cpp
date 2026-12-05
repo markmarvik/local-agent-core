@@ -128,9 +128,11 @@ bool decode_base64(const std::string& in, std::string& out) {
     std::string clean;
     clean.reserve(in.size());
     bool padded = false;
+    int pad = 0;
     for (unsigned char c : in) {
         if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
         if (c == '=') {
+            if (++pad > 2) return false;
             padded = true;
             clean.push_back('=');
             continue;
