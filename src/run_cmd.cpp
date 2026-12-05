@@ -137,6 +137,7 @@ CmdResult run_cmd(const std::vector<std::string>& argv, const std::string& cwd, 
         if (timeout_ms > 0 && std::chrono::steady_clock::now() >= deadline) {
             r.timed_out = true;
             ::kill(-pid, SIGKILL);
+            ::kill(pid, SIGKILL);
             while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }
             done = true;
